@@ -1,4 +1,4 @@
-import { pool } from "../db.js";
+import { jobPool as pool, assertActiveLease, LeaseLostError, ParentAccessError } from "../lease.js";
 import { logger } from "../logger.js";
 import { performMarketRecon, type MarketContext } from "../ai/search.js";
 
@@ -13,9 +13,14 @@ export async function stepMarketRecon(
   if (parentJobId) {
     try {
       const { rows } = await pool.query<{ market_context: MarketContext | string }>(
-        `SELECT market_context FROM simulation_jobs WHERE id = $1`,
-        [parentJobId]
+        `SELECT parent.market_context FROM simulation_jobs child
+         JOIN simulation_jobs parent ON parent.id=child.parent_job_id
+           AND parent.user_id=child.user_id AND parent.status='completed'
+         JOIN ideas source_idea ON source_idea.id=parent.idea_id AND source_idea.user_id=parent.user_id
+         WHERE child.id=$1 AND parent.id=$2`,
+        [jobId,parentJobId]
       );
+      if (!rows[0]) throw new ParentAccessError();
       if (rows[0]?.market_context) {
         const parentContext: MarketContext =
           typeof rows[0].market_context === "string"
@@ -41,6 +46,7 @@ export async function stepMarketRecon(
         return clonedContext;
       }
     } catch (err) {
+      if(err instanceof LeaseLostError || err instanceof ParentAccessError) throw err;
       logger.warn("failed to clone parent market context, performing fresh recon", {
         jobId,
         parentJobId,
@@ -50,6 +56,7 @@ export async function stepMarketRecon(
   }
 
   logger.info("starting fresh market recon phase", { jobId });
+  await assertActiveLease();
   const marketContext = await performMarketRecon(ideaText);
 
   await pool.query(

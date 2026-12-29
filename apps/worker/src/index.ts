@@ -1,92 +1,65 @@
-import "./loadEnv.js"; // must be first — populates process.env before ./env.ts runs
-
-import { claimNextJob, completeJob, failJob, reapStaleJobs } from "./claimJob.js";
-import { ensureSchemaUpgrades, pool } from "./db.js";
+import "./loadEnv.js";
+import { claimNextJob,completeJob,failJob,reapStaleJobs } from "./claimJob.js";
+import { assertSchemaReady,pool } from "./db.js";
 import { env } from "./env.js";
 import { logger } from "./logger.js";
 import { runSimulation } from "./runSimulation.js";
-import { startHealthServer, workerStats } from "./server.js";
+import { startHealthServer,workerStats } from "./server.js";
+import { notifyJobCompletion } from "./notify/email.js";
+import { dispatchSignedWebhook } from "./notify/webhook.js";
+import { LeaseLostError } from "./lease.js";
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-let shuttingDown = false;
-let lastReapTime = 0;
-const REAP_INTERVAL_MS = 30_000;
-
-async function tick(): Promise<void> {
-  const now = Date.now();
-  if (now - lastReapTime > REAP_INTERVAL_MS) {
-    lastReapTime = now;
+const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
+let shuttingDown=false,lastReapTime=0;
+const REAP_INTERVAL_MS=30000;
+async function tick(){
+  if(Date.now()-lastReapTime>REAP_INTERVAL_MS){
+    lastReapTime=Date.now();
+    try {const reaped=await reapStaleJobs();if(reaped)logger.info("reaped stale jobs",{reaped});}
+    catch(err){logger.warn("stale job sweep failed",{error:String(err)});}
+  }
+  const job=await claimNextJob();if(!job)return;
+  workerStats.currentJobId=job.id;workerStats.lastHeartbeat=new Date();
+  const startedAt=Date.now();
+  try{
+    const report=await runSimulation(job);
+    if(!await completeJob(job)) throw new LeaseLostError();
+    workerStats.processedCount++;
+    logger.info("job completed",{jobId:job.id,durationMs:Date.now()-startedAt});
+    // Best-effort notifications only after the winning worker commits the
+    // completed state. Delivery failure cannot change a completed job.
     try {
-      const reaped = await reapStaleJobs();
-      if (reaped > 0) {
-        logger.info("reaped stale/crashed jobs", { reapedCount: reaped });
-      }
-    } catch (reapErr) {
-      logger.warn("failed to reap stale jobs", { error: String(reapErr) });
+      await notifyJobCompletion({jobId:job.id,userId:job.userId,ideaText:job.ideaText,report});
+      if(job.webhookUrl) await dispatchSignedWebhook(job.webhookUrl,{
+        event:"simulation.completed",jobId:job.id,status:"completed",mode:job.mode,
+        headline:report.headline,adoptionRange:{low:report.overallAdoptionLow,high:report.overallAdoptionHigh},
+        priceSensitivity:report.priceSensitivity,actionPlan:report.actionPlan,
+        consensusMetrics:report.consensusMetrics,timestamp:new Date().toISOString()
+      },env.WEBHOOK_SIGNING_SECRET);
+    } catch(err){logger.warn("completion notification failed",{jobId:job.id,error:String(err)});}
+  }catch(err){
+    if(err instanceof LeaseLostError){logger.info("job cancelled or lease reclaimed",{jobId:job.id});return;}
+    const message=err instanceof Error?err.message:String(err);
+    if(await failJob(job,message)){
+      workerStats.failedCount++;
+      logger.error("job failed",{jobId:job.id,error:message});
+      if(job.webhookUrl)await dispatchSignedWebhook(job.webhookUrl,{event:"simulation.failed",jobId:job.id,status:"failed",timestamp:new Date().toISOString()},env.WEBHOOK_SIGNING_SECRET);
     }
-  }
-
-  const job = await claimNextJob();
-  if (!job) return;
-
-  workerStats.currentJobId = job.id;
-  workerStats.lastHeartbeat = new Date();
-  logger.info("job claimed", { jobId: job.id, mode: job.mode, panelSize: job.panelSize });
-  const startedAt = Date.now();
-  try {
-    await runSimulation(job);
-    await completeJob(job.id);
-    workerStats.processedCount += 1;
-    workerStats.currentJobId = null;
-    logger.info("job completed", { jobId: job.id, durationMs: Date.now() - startedAt });
-  } catch (err) {
-    workerStats.failedCount += 1;
-    workerStats.currentJobId = null;
-    const message = err instanceof Error ? err.message : String(err);
-    await failJob(job.id, message);
-    logger.error("job failed", { jobId: job.id, error: message, durationMs: Date.now() - startedAt });
-  }
+  }finally{workerStats.currentJobId=null;}
 }
-
-async function main(): Promise<void> {
+async function main(){
+  await assertSchemaReady();
   startHealthServer();
-  await ensureSchemaUpgrades();
-  try {
-    const initialReaped = await reapStaleJobs();
-    if (initialReaped > 0) {
-      logger.info("initial boot stale job sweep", { reapedCount: initialReaped });
-    }
-  } catch (e) {
-    logger.warn("boot stale job sweep notice", { error: String(e) });
+  await reapStaleJobs();
+  logger.info("worker started",{pollIntervalMs:env.WORKER_POLL_INTERVAL_MS});
+  while(!shuttingDown){
+    try{await tick();}catch(err){logger.error("worker tick failed",{error:String(err)});}
+    if(!shuttingDown)await sleep(env.WORKER_POLL_INTERVAL_MS);
   }
-
-  logger.info("worker started", { pollIntervalMs: env.WORKER_POLL_INTERVAL_MS });
-  while (!shuttingDown) {
-    try {
-      await tick();
-    } catch (err) {
-      // A failure in the claim/poll path itself (e.g. DB blip) — log and keep going.
-      const message = err instanceof Error ? err.message : String(err);
-      const hint = /ENOTFOUND|ENETUNREACH/.test(message)
-        ? "DNS/route failure — if this is db.<ref>.supabase.co, that host is IPv6-only; use the Session pooler connection string instead."
-        : undefined;
-      logger.error("tick error", { error: message, ...(hint ? { hint } : {}) });
-    }
-    if (!shuttingDown) await sleep(env.WORKER_POLL_INTERVAL_MS);
-  }
+  await pool.end();
+  process.exit(0);
 }
-
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    logger.info("shutting down", { signal });
-    void pool.end().then(() => process.exit(0));
-  });
+for(const signal of ["SIGINT","SIGTERM"] as const){
+  process.on(signal,()=>{shuttingDown=true;logger.info("stopping after active job",{signal});});
 }
-
-main().catch((err) => {
-  logger.error("fatal", { error: err instanceof Error ? err.message : String(err) });
-  process.exit(1);
-});
+main().catch(err=>{logger.error("fatal",{error:String(err)});process.exit(1);});

@@ -31,7 +31,7 @@ export default async function PublicReportPage({ params }: { params: Promise<{ t
      FROM simulation_jobs j
      JOIN ideas i ON i.id = j.idea_id
      LEFT JOIN reports r ON r.job_id = j.id
-     WHERE j.share_token = $1`,
+     WHERE j.share_token = $1 AND j.status='completed' AND r.summary_json IS NOT NULL AND i.user_id=j.user_id`,
     [token]
   );
 
@@ -171,7 +171,7 @@ export default async function PublicReportPage({ params }: { params: Promise<{ t
                 <div className="mt-1.5 h-1.5 w-full bg-zinc-800 rounded-full overflow-hidden">
                   <div
                     className="h-full bg-emerald-400 rounded-full"
-                    style={{ width: `${Math.min(100, Math.max(10, report.overallAdoptionHigh))}%` }}
+                    style={{ width: `${Math.min(100, Math.max(0, report.overallAdoptionHigh))}%` }}
                   />
                 </div>
               </div>

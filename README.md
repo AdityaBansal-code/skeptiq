@@ -2,7 +2,7 @@
 
 Skeptiq is an AI-assisted market-validation platform for stress-testing a product or business idea before investing heavily in it. A founder submits a proposition, selects an audience and simulation depth, and receives a structured synthetic focus-group report: independent reactions, opinion segments, objections, price-sensitivity signals, a multi-persona discussion, evidence-linked conclusions, and a concrete real-world validation plan.
 
-The repository contains a Next.js application, a long-running simulation worker, shared TypeScript contracts, and a Supabase/PostgreSQL schema. The name is provisional and can be changed without altering the core architecture.
+The repository contains a Next.js application, a long-running simulation worker, shared TypeScript contracts, and a Supabase/PostgreSQL schema. **Public demo:** Start the web app and visit `/sample-report`, no account, database data or inference required. The name is provisional and can be changed without altering the core architecture.
 
 > [!IMPORTANT]
 > The participants are AI-generated personas. Adoption ranges, segments, quotes, and pricing outputs are simulated decision-support signals—not measured market demand. Use the report to form hypotheses and design interviews or experiments, not as a substitute for evidence from real customers.
@@ -49,7 +49,7 @@ Idea + configuration
 Report, export, sharing, follow-up Q&A, and notifications
 ```
 
-After each stage the worker records a progress checkpoint on the job row (used to show progress). Checkpoints are not currently read back for recovery: a job that is re-queued after a crash restarts from the first stage rather than resuming. The worker records heartbeats, retries transient stage failures, cleans partial stage artifacts before a retry, tracks token usage, and checks for cancellation. A stale-job reaper can reclaim interrupted work after the worker restarts.
+The worker claims with PostgreSQL `FOR UPDATE SKIP LOCKED` and a unique lease. Every artifact write checks the active lease under a transaction row lock, fencing the old worker if a run is cancelled or recovered. After each stage the worker records a progress checkpoint on the job row (used to show progress). Checkpoints are not currently read back for recovery: a job that is re-queued after a crash restarts from the first stage rather than resuming. The worker records heartbeats, retries transient stage failures, cleans partial stage artifacts before a retry, tracks token usage, and checks for cancellation. A stale-job reaper can reclaim interrupted work after the worker restarts.
 
 ### Simulation controls
 
@@ -95,12 +95,12 @@ supabase/
 
 The web app provides:
 
-- a public landing page and magic-link authentication;
+- a public landing page, a login-free illustrative sample report at `/sample-report`, and magic-link authentication;
 - an authenticated overview and new-simulation workflow;
 - simulation archive, persona explorer, reports, and settings;
 - a live job page driven by Supabase Realtime updates;
 - Markdown and JSON report exports;
-- public report sharing using an exact share token checked server-side;
+- private-by-default reports with explicit, revocable public sharing using an exact share token checked server-side;
 - branch/pivot creation and post-run persona cross-examination;
 - worker health, queue state, and wake endpoints for hosts that sleep idle services.
 
@@ -108,9 +108,9 @@ The web app provides:
 
 The worker claims queued jobs from PostgreSQL and advances them through the pipeline. It exposes:
 
-- `GET /health` (and `/`) for liveness and current-job state;
-- `GET /metrics` for worker metrics;
-- `POST /chat` (and `/api/chat`) for persona follow-up inference used by the web server.
+- `GET /health` (and `/`) for liveness only, without private job identifiers;
+- `GET /metrics` for worker metrics (server-to-server authentication required);
+- `POST /chat` (and `/api/chat`) for authenticated, owner-scoped, idempotent persona follow-up inference used by the web server.
 
 The inference router uses Groq first and can fall back to free OpenRouter routes when configured. Model identifiers and free-tier availability can change, so treat the constants in `apps/worker/src/ai/groq.ts` as deployment configuration that should be rechecked periodically.
 
@@ -120,9 +120,10 @@ Supabase/PostgreSQL stores ideas, simulation jobs, clusters, personas, dialogue 
 
 - owner-scoped row-level security for browser access;
 - Realtime publication for job and dialogue updates;
-- atomic simulation creation through a database function;
+- atomic job creation using owner-row locking, server-only RPC permissions and a two-job concurrency quota;
 - status constraints shared conceptually with `packages/shared/src/status.ts`;
-- heartbeat and recovery fields for long-running work.
+- heartbeat, unique worker leases and recovery fields for long-running work;
+- atomic cross-examination request reservations, idempotency and per-user rate limits.
 
 The worker and server routes use a privileged PostgreSQL connection, so their authorization checks remain security-critical even when RLS is enabled for browser clients.
 
@@ -133,7 +134,7 @@ The worker and server routes use a privileged PostgreSQL connection, so their au
 - **Database:** PostgreSQL via Supabase, `pg`, SQL migrations
 - **Validation/contracts:** Zod and a shared workspace package
 - **AI inference:** Groq SDK with optional OpenRouter fallback
-- **Embeddings/clustering:** `@xenova/transformers` and `ml-kmeans`, run in the worker
+- **Embeddings/clustering:** `@huggingface/transformers` and `ml-kmeans`, run in the worker
 - **Workspace:** pnpm monorepo
 
 ## Local setup
@@ -179,7 +180,7 @@ Required variables:
 | `DATABASE_URL`                  | Server-side PostgreSQL connection for dashboard, exports, and sharing |
 | `WORKER_HEALTH_URL`             | Base URL of the worker, such as `http://localhost:3001`               |
 
-`WORKER_URL` and `NEXT_PUBLIC_WORKER_URL` are accepted aliases, but `WORKER_HEALTH_URL` is the recommended server-side setting. If the worker is unavailable, the web chat route can use optional `GROQ_API_KEY` and `OPENROUTER_API_KEY` values directly; these keys must never use a `NEXT_PUBLIC_` prefix.
+`WORKER_URL` and `NEXT_PUBLIC_WORKER_URL` are accepted aliases, but `WORKER_HEALTH_URL` is the recommended server-side setting. Set the same high-entropy `WORKER_SHARED_SECRET` (at least 32 characters) on both the web and worker. The web uses no inference keys and fails closed if the worker is unavailable; it never retries via a second local model.
 
 Configure the application's local and deployed auth callback URLs in Supabase Authentication settings.
 
@@ -194,6 +195,8 @@ cp apps/worker/.env.example apps/worker/.env
 | `DATABASE_URL`            | Yes              | PostgreSQL session-pooler connection used by the long-running worker |
 | `GROQ_API_KEY`            | For inference    | Primary model provider key                                           |
 | `OPENROUTER_API_KEY`      | No               | Fallback model provider key                                          |
+| `WORKER_SHARED_SECRET`    | For chat/metrics | Same server-only value as the web, at least 32 characters |
+| `WEBHOOK_SIGNING_SECRET`  | For webhooks     | Server-only HMAC key, at least 32 characters |
 | `WORKER_POLL_INTERVAL_MS` | No               | Queue polling interval; defaults to `2000`                           |
 | `LOG_LEVEL`               | No               | `debug`, `info`, `warn`, or `error`                                  |
 | `WORKER_PORT` / `PORT`    | No               | Health-server port; defaults to `3001`                               |
@@ -237,11 +240,11 @@ pnpm build
 pnpm format:check
 ```
 
-Focused worker tests use Node's test runner through `tsx`; there is not yet a single repository-wide test command:
+Focused worker tests use Node's test runner through `tsx`. Use `pnpm test` from the repository root or `pnpm --filter worker test` for the worker. The following focused subset can also be run:
 
 ```bash
 pnpm --filter worker exec node --import tsx --test \
-  src/ai/search.test.ts \
+  --import ./src/test-setup.ts src/ai/search.test.ts \
   src/ai/completion-quality.test.ts \
   src/pipeline/dialogue-quality.test.ts
 ```
@@ -250,11 +253,7 @@ The current `lint` scripts are placeholders, not a configured ESLint gate.
 
 ## Deployment
 
-1. Deploy the Supabase migrations and configure authentication redirect URLs.
-2. Deploy `apps/web` to a Next.js-compatible host and add the web environment variables.
-3. Deploy the worker as a persistent Node service. Build its Docker image from the repository root using `apps/worker/Dockerfile`.
-4. Set the web app's `WORKER_HEALTH_URL` to the worker's public base URL.
-5. Verify `/health`, create a small simulation, watch every pipeline transition, and confirm the final report before increasing panel size.
+Follow the [production rollout and verification runbook](./DEPLOYMENT.md). The old worker must be stopped before applying the new hardening migration; it otherwise recreates the insecure RPC and auto-generates share tokens. Test the migration on staging, provision matching server-only secrets, deploy the new worker and web, then verify health, auth and the smallest possible synthetic run. Do not apply migrations or start live inference just to show the sample.
 
 Hosts that suspend free services can terminate an active simulation. The worker's heartbeat and stale-job recovery reduce the chance of a permanently stuck job, but they do not make an interrupted model call instantaneous or guarantee zero duplicated provider work.
 
@@ -264,7 +263,7 @@ Hosts that suspend free services can terminate an active simulation. The worker'
 - Browser access is protected by Supabase Auth and row-level security; privileged worker and server database access must retain explicit ownership checks.
 - Public shares are resolved server-side using the complete token rather than broad anonymous table access.
 - Webhook delivery validates HTTPS targets and blocks private/reserved network destinations to reduce SSRF risk.
-- The browser-facing chat API authenticates the user before proxying to the worker. In production, also keep the worker private or add service-to-service authentication and restrict CORS; the worker's direct chat endpoint is not intended as a public unauthenticated API.
+- The browser-facing chat API verifies owner access; the worker rechecks ownership and requires a server-to-server secret. Request reservations and atomic limits prevent duplicate stored answers and overlapping quota bypass. Public health deliberately exposes no job identifier.
 - Free model tiers have changing quotas, model inventories, latency, and availability. Configure fallbacks and monitor provider failures.
 - Reports may contain model-generated inaccuracies or stereotypes. Do not use them for high-stakes decisions or claims about protected groups.
 
@@ -274,8 +273,8 @@ Hosts that suspend free services can terminate an active simulation. The worker'
 - Search reconnaissance depends on public search results and can be incomplete.
 - Price sensitivity is directional because the sample is synthetic and small.
 - Provider output quality and quotas can materially change a run.
-- ESLint and a repository-wide automated test command are not configured yet.
-- The worker chat endpoint needs network isolation or service authentication for a hardened public deployment.
+- ESLint remains a placeholder; the test command does not constitute a production integration test. Real auth and provider inference still require staging smoke tests.
+- Free hosting can pause the worker or the database; production readiness depends on monitoring and a verified staging run.
 - No open-source license is currently included; the repository is not automatically licensed for reuse.
 
 ## Contributing
@@ -291,3 +290,11 @@ Keep changes scoped and source-grounded. Before opening a pull request:
 ## Project status
 
 This is an active pre-release project. The product name, model routing, deployment choices, and some operational controls may change as real-user validation continues.
+
+### Public demo and secure local verification
+
+The landing page links to **/sample-report**, an illustrative report with fictional examples, no login, no model usage, and no measured adoption metrics. Actual runs remain private unless the owner enables a public link; links can be revoked.
+
+Before running/deploying the new worker/web, apply `supabase/migrations/20260908030000_harden_job_ownership_and_leases.sql` in order (test/staging first). The worker no longer modifies SQL definitions at runtime. Configure the same strong, server-only `WORKER_SHARED_SECRET` (at least 32 characters) on both services. Public `/health` reports liveness without identifiers; chat and metrics require that secret. Webhook delivery requires an operator-provisioned `WEBHOOK_SIGNING_SECRET` of at least 32 characters. A recipient verifies the HMAC-SHA256 of the timestamp, a dot, and the raw body against `X-IceCream-Signature`; timestamp is in `X-IceCream-Timestamp`. Destinations must be public HTTPS, port 443; redirects are not followed.
+
+Regression tests cover atomic owner quotas, direct insert prevention, concurrent claims, stale/cancelled leases, signed webhook address policy, chat authorization/idempotency, deterministic silhouette and comparable simulated price thresholds. Integration tests require the explicitly isolated loopback database specified in the test file; they skip on any other URL. Provider calls are mocked/disabled in those tests.

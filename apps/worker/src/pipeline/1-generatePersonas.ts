@@ -7,7 +7,7 @@ import {
   type PersonaProfile,
 } from "@repo/shared";
 import { GROQ_MODELS, jsonCompletion, TokenTracker } from "../ai/groq.js";
-import { pool } from "../db.js";
+import { jobPool as pool, assertActiveLease, LeaseLostError } from "../lease.js";
 import { logger } from "../logger.js";
 
 export interface PersonaRecord {
@@ -56,8 +56,13 @@ export async function clonePersonasFromParent(
 ): Promise<PersonaRecord[]> {
   logger.info("cloning personas from parent job", { jobId, parentJobId });
   const { rows } = await pool.query<{ profile: PersonaProfile; system_prompt: string }>(
-    `SELECT profile, system_prompt FROM personas WHERE job_id = $1 ORDER BY id ASC`,
-    [parentJobId]
+    `SELECT p.profile,p.system_prompt FROM simulation_jobs child
+         JOIN simulation_jobs parent ON parent.id=child.parent_job_id
+           AND parent.user_id=child.user_id AND parent.status='completed'
+         JOIN ideas source_idea ON source_idea.id=parent.idea_id AND source_idea.user_id=parent.user_id
+         JOIN personas p ON p.job_id=parent.id
+         WHERE child.id=$1 AND parent.id=$2 ORDER BY p.id ASC`,
+    [jobId,parentJobId]
   );
 
   if (rows.length === 0) {
@@ -183,6 +188,7 @@ ${ideaText}
 
 Generate exactly ${panelSize} realistic, highly relevant personas strictly from the "${presetConfig.label}" cohort.`;
 
+  await assertActiveLease();
   const result = await jsonCompletion({
     model: GROQ_MODELS.REASONING,
     messages: [
@@ -212,6 +218,7 @@ Generate exactly ${panelSize} realistic, highly relevant personas strictly from 
 
     const existingNames = allPersonas.map((p) => `${p.name} (${p.archetype})`).join(", ");
     try {
+      await assertActiveLease();
       const backfillResult = await jsonCompletion({
         model: GROQ_MODELS.REASONING,
         messages: [
@@ -230,12 +237,14 @@ Generate exactly ${panelSize} realistic, highly relevant personas strictly from 
         allPersonas.push(...backfillResult.personas);
       }
     } catch (backfillErr) {
+      if(backfillErr instanceof LeaseLostError) throw backfillErr;
       logger.warn("backfill pass notice", { error: String(backfillErr) });
       break;
     }
   }
 
-  const personasToInsert = allPersonas.slice(0, panelSize);
+  const distinct = [...new Map(allPersonas.map(p=>[p.name.trim().toLowerCase(),p])).values()];
+  const personasToInsert = distinct.slice(0, panelSize);
   if (personasToInsert.length === 0) {
     throw new Error(`No personas generated for job ${jobId}`);
   }

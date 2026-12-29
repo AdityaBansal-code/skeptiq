@@ -1,7 +1,7 @@
 import { chatCompletion, GROQ_MODELS, TokenTracker } from "../ai/groq.js";
-import { pool } from "../db.js";
+import { jobPool as pool, assertActiveLease, LeaseLostError } from "../lease.js";
 import { logger } from "../logger.js";
-import { touchHeartbeat } from "../claimJob.js";
+
 import type { PersonaRecord } from "./1-generatePersonas.js";
 import type { IndependentReaction } from "./2-independentReactions.js";
 import type { ClusterRecord } from "./3-clustering.js";
@@ -49,8 +49,9 @@ export async function runCrossTalk(
   const turns: CrossTalkTurn[] = [];
 
   async function generateTurn(speaker: PersonaRecord, prompt: string): Promise<string> {
-    return requestDialogueTurn((correction) =>
-      chatCompletion({
+    return requestDialogueTurn(async (correction) => {
+      await assertActiveLease();
+      return chatCompletion({
         model: GROQ_MODELS.FAST,
         messages: [
           { role: "system", content: speaker.system_prompt },
@@ -61,8 +62,8 @@ export async function runCrossTalk(
         maxTokens: 400,
         seed: options?.seed,
         tracker: options?.tracker,
-      }),
-    );
+      });
+    });
   }
 
   // Helper to record a turn
@@ -89,9 +90,10 @@ export async function runCrossTalk(
         roundNumber,
       };
       turns.push(record);
-      await touchHeartbeat(jobId);
+      await assertActiveLease();
       return record;
     } catch (err) {
+      if(err instanceof LeaseLostError) throw err;
       logger.warn("failed to record crosstalk turn", { error: String(err) });
       return null;
     }
@@ -167,6 +169,7 @@ Format your output in two parts:
         });
       }
     } catch (err) {
+      if(err instanceof LeaseLostError) throw err;
       logger.warn("opening turn failed", { error: String(err) });
     }
   }
@@ -224,6 +227,7 @@ Respond directly to what was just discussed in the room:
 
       await recordTurn(responder.id, content, currentRound++, lastTurn?.id);
     } catch (err) {
+      if(err instanceof LeaseLostError) throw err;
       logger.warn("debate turn failed", { error: String(err) });
     }
   }
@@ -278,6 +282,7 @@ Weigh in on the business model and economics:
 
       await recordTurn(speaker.id, content, currentRound++);
     } catch (err) {
+      if(err instanceof LeaseLostError) throw err;
       logger.warn("pricing turn failed", { error: String(err) });
     }
   }
@@ -328,6 +333,7 @@ Share your natural closing perspective with the group:
 
       await recordTurn(speaker.id, content, currentRound++);
     } catch (err) {
+      if(err instanceof LeaseLostError) throw err;
       logger.warn("verdict turn failed", { error: String(err) });
     }
   }
@@ -338,5 +344,6 @@ Share your natural closing perspective with the group:
     targetRounds,
   });
 
+  if(turns.length<Math.ceil(targetRounds/2))throw new Error("Too few valid discussion turns to synthesize a useful report.");
   return turns;
 }

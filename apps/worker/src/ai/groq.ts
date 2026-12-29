@@ -28,7 +28,7 @@ export function getGroqClient(): Groq {
     );
   }
   if (!groqClient) {
-    groqClient = new Groq({ apiKey: env.GROQ_API_KEY });
+    groqClient = new Groq({ apiKey: env.GROQ_API_KEY, timeout:20_000, maxRetries:0 });
   }
   return groqClient;
 }
@@ -364,7 +364,7 @@ export async function chatCompletion(options: {
 export async function jsonCompletion<T>(options: {
   model?: string;
   messages: ChatMessage[];
-  schema: z.ZodType<T, z.ZodTypeDef, any>;
+  schema: z.ZodType<T, unknown>;
   temperature?: number;
   maxTokens?: number;
   seed?: number | null;

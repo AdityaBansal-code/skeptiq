@@ -94,7 +94,7 @@ export const jobConfigSchema = z.object({
   rounds: z.number().int().min(3).max(50).default(12),
   audiencePreset: audiencePresetSchema.default("general_consumer"),
   seed: z.number().int().nullable().default(null),
-  webhookUrl: z.string().url().nullable().default(null),
+  webhookUrl: z.string().url().max(2048).refine(v=>v.startsWith('https://'),'Use a public HTTPS webhook URL').nullable().default(null),
   /**
    * Number of opinion segments to cluster into. `null` = let the worker
    * auto-pick k via silhouette score (see architecture §4).

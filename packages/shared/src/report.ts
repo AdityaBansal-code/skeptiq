@@ -33,21 +33,7 @@ export function sanitizeRange(low: unknown, high: unknown): { low: number; high:
   };
 }
 
-export const reportSegmentSchema = z.preprocess(
-  (val) => {
-    if (val && typeof val === "object") {
-      const raw = val as Record<string, unknown>;
-      const { low, high } = sanitizeRange(raw.adoptionLikelihoodLow, raw.adoptionLikelihoodHigh);
-      return {
-        ...raw,
-        adoptionLikelihoodLow: low,
-        adoptionLikelihoodHigh: high,
-        sizePct: Math.max(0, Math.min(100, Number(raw.sizePct) || 0)),
-      };
-    }
-    return val;
-  },
-  z
+export const reportSegmentSchema = z
     .object({
       label: z.string().min(1),
       /** Share of the panel in this segment; segment sizes should sum to ~100. */
@@ -62,8 +48,7 @@ export const reportSegmentSchema = z.preprocess(
     .refine((s) => s.adoptionLikelihoodLow <= s.adoptionLikelihoodHigh, {
       message: "adoptionLikelihoodLow must be <= adoptionLikelihoodHigh",
       path: ["adoptionLikelihoodLow"],
-    }),
-);
+    });
 
 export type ReportSegment = z.infer<typeof reportSegmentSchema>;
 
@@ -121,21 +106,7 @@ export const evidenceClaimSchema = z.object({
 });
 export type EvidenceClaim = z.infer<typeof evidenceClaimSchema>;
 
-export const reportSummarySchema = z.preprocess(
-  (val) => {
-    if (val && typeof val === "object") {
-      const raw = val as Record<string, unknown>;
-      const { low, high } = sanitizeRange(raw.overallAdoptionLow, raw.overallAdoptionHigh);
-      return {
-        ...raw,
-        overallAdoptionLow: low,
-        overallAdoptionHigh: high,
-        panelSizeEffective: Math.max(1, Number(raw.panelSizeEffective) || 1),
-      };
-    }
-    return val;
-  },
-  z
+export const reportSummarySchema = z
     .object({
       /** One line. Explicitly a distribution statement, not "scores 80%". */
       headline: z.string().min(1),
@@ -152,11 +123,11 @@ export const reportSummarySchema = z.preprocess(
       consensusMetrics: consensusMetricsSchema.optional(),
       actionPlan: actionPlanSchema.optional(),
       evidenceClaims: z.array(evidenceClaimSchema).default([]),
+      embeddingVersion: z.string().min(1).optional(),
     })
     .refine((r) => r.overallAdoptionLow <= r.overallAdoptionHigh, {
       message: "overallAdoptionLow must be <= overallAdoptionHigh",
       path: ["overallAdoptionLow"],
-    }),
-);
+    });
 
 export type ReportSummary = z.infer<typeof reportSummarySchema>;

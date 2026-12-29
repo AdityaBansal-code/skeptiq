@@ -39,7 +39,7 @@ export async function GET(
     const jobRes = await pool.query<ExportJobRow>(
       `SELECT j.*, i.raw_text as idea_text
        FROM simulation_jobs j
-       JOIN ideas i ON i.id = j.idea_id
+       JOIN ideas i ON i.id = j.idea_id AND i.user_id=j.user_id
        WHERE j.id::text = $1 OR j.share_token = $1
        LIMIT 1`,
       [rawId]
@@ -54,7 +54,7 @@ export async function GET(
     let authorized = false;
 
     // Public share token matched in URL path or query
-    if (job.share_token && (rawId === job.share_token || queryToken === job.share_token)) {
+    if (job.status==='completed' && job.share_token && (rawId === job.share_token || queryToken === job.share_token)) {
       authorized = true;
     }
 
@@ -375,6 +375,6 @@ export async function GET(
     });
   } catch (err) {
     console.error("Export generation error:", err);
-    return NextResponse.json({ error: String(err) }, { status: 500 });
+    return NextResponse.json({ error: "Could not generate report export." }, { status: 500 });
   }
 }

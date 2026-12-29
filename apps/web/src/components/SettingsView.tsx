@@ -1,4 +1,4 @@
-import { AUDIENCE_PRESETS, DEBATE_LEVELS, SIMULATION_MODES, PANEL_SIZE_DEFAULT } from "@repo/shared";
+import { AUDIENCE_PRESETS, DEBATE_LEVELS, jobConfigSchema, PANEL_SIZE_DEFAULT } from "@repo/shared";
 import { SignOutButton } from "@/components/SignOutButton";
 
 interface SettingsViewProps {
@@ -18,7 +18,8 @@ function ReadOnlyValue({ label, value, description }: { label: string; value: st
 export function SettingsView({ userEmail }: SettingsViewProps) {
   const defaultAudience = AUDIENCE_PRESETS.general_consumer.label;
   const defaultDebate = DEBATE_LEVELS.standard;
-  const defaultMode = SIMULATION_MODES.includes("segmentation") ? "Segmentation" : SIMULATION_MODES[0];
+  const mode = jobConfigSchema.parse({}).mode;
+  const defaultMode = mode[0]!.toUpperCase() + mode.slice(1);
 
   return (
     <div className="max-w-4xl space-y-8 pb-12">

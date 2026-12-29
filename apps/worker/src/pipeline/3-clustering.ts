@@ -1,7 +1,7 @@
 import { kmeans } from "ml-kmeans";
 import { z } from "zod";
 import { GROQ_MODELS, jsonCompletion } from "../ai/groq.js";
-import { pool } from "../db.js";
+import { jobPool as pool, assertActiveLease, LeaseLostError } from "../lease.js";
 import { logger } from "../logger.js";
 import type { PersonaRecord } from "./1-generatePersonas.js";
 import type { IndependentReaction } from "./2-independentReactions.js";
@@ -50,6 +50,8 @@ export function computeSilhouetteScore(data: number[][], clusterAssignments: num
   for (let i = 0; i < n; i++) {
     const currentCluster = clusterAssignments[i] ?? 0;
     const sameClusterIndices = clusters.get(currentCluster)!;
+    // By definition a singleton contributes zero, not a perfect score.
+    if(sameClusterIndices.length===1) continue;
 
     // Compute a(i): average distance to points in same cluster
     let a = 0;
@@ -85,7 +87,7 @@ export function computeSilhouetteScore(data: number[][], clusterAssignments: num
 /**
  * Automatically determines optimal k (number of market segments) via Silhouette Score.
  */
-function findOptimalK(data: number[][], maxK = 5): { k: number; clusters: number[]; score: number } {
+export function findOptimalK(data: number[][], maxK = 5, seed = 0): { k: number; clusters: number[]; score: number } {
   const n = data.length;
   if (n <= 3) {
     return { k: 1, clusters: new Array(n).fill(0), score: 0 };
@@ -93,13 +95,13 @@ function findOptimalK(data: number[][], maxK = 5): { k: number; clusters: number
 
   const minK = 2;
   const upperK = Math.min(maxK, n - 1);
-  let bestK = 2;
-  let bestScore = -Infinity;
+  let bestK = 1;
+  let bestScore = 0;
   let bestClusters = new Array(n).fill(0);
 
   for (let k = minK; k <= upperK; k++) {
     try {
-      const res = kmeans(data, k, { maxIterations: 40 });
+      const res = kmeans(data, k, { maxIterations: 40, seed });
       const score = computeSilhouetteScore(data, res.clusters);
       if (score > bestScore) {
         bestScore = score;
@@ -119,7 +121,8 @@ export async function runClustering(
   ideaText: string,
   personas: PersonaRecord[],
   reactions: IndependentReaction[],
-  targetClusters?: number | null
+  targetClusters?: number | null,
+  seed?: number | null
 ): Promise<ClusterRecord[]> {
   logger.info("running semantic clustering", {
     jobId,
@@ -142,7 +145,7 @@ export async function runClustering(
     // User requested explicit fixed k
     selectedK = Math.min(targetClusters, reactions.length);
     try {
-      const result = kmeans(data, selectedK, { maxIterations: 50 });
+      const result = kmeans(data, selectedK, { maxIterations: 50, seed: seed ?? 0 });
       clusterIndices = result.clusters;
     } catch {
       clusterIndices = new Array(reactions.length).fill(0);
@@ -150,7 +153,7 @@ export async function runClustering(
     }
   } else {
     // Auto-pick optimal k via Silhouette Score
-    const optimal = findOptimalK(data, 5);
+    const optimal = findOptimalK(data, 5, seed ?? 0);
     selectedK = optimal.k;
     clusterIndices = optimal.clusters;
     logger.info("auto-selected optimal segment count via silhouette score", {
@@ -202,6 +205,7 @@ ${quotes}`;
     let summary = "Group of consumer reactions with similar needs and objections.";
 
     try {
+      await assertActiveLease();
       const completion = await jsonCompletion({
         model: GROQ_MODELS.FAST,
         messages: [
@@ -214,6 +218,7 @@ ${quotes}`;
       label = completion.label;
       summary = completion.summary;
     } catch (err) {
+      if(err instanceof LeaseLostError) throw err;
       logger.warn("failed to generate cluster label with LLM, using fallback", {
         jobId,
         idx,

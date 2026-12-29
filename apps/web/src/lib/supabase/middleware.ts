@@ -43,6 +43,10 @@ export async function updateSession(request: NextRequest): Promise<NextResponse>
     return NextResponse.redirect(url);
   }
 
+  // Public demo and shared documents need no authentication network call.
+  // API handlers enforce their own auth and return proper HTTP errors.
+  if (pathname === '/sample-report' || pathname.startsWith('/share/') || pathname.startsWith('/api/')) return response;
+
   const {
     data: { user },
   } = await supabase.auth.getUser();

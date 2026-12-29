@@ -9,16 +9,17 @@
     "enqueue": "tsx src/dev/enqueue.ts",
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "lint": "echo \"(eslint wired up in Phase 2)\""
+    "lint": "echo \"(eslint wired up in Phase 2)\"",
+    "test": "tsx --import ./src/test-setup.ts --test \"src/**/*.test.ts\""
   },
   "dependencies": {
     "@repo/shared": "workspace:*",
-    "@xenova/transformers": "^2.17.2",
+    "@huggingface/transformers": "4.4.0",
     "dotenv": "^16.4.7",
     "groq-sdk": "^1.6.0",
     "ml-kmeans": "^7.0.1",
     "pg": "^8.13.1",
-    "zod": "^3.24.1"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

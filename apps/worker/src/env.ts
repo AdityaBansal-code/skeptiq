@@ -15,6 +15,10 @@ const envSchema = z.object({
     (val) => (typeof val === "string" && val.trim() === "" ? undefined : val),
     z.string().min(1).optional()
   ),
+  /** Shared only by web server and worker; HTTP chat/metrics fail closed without it. */
+  WORKER_SHARED_SECRET: z.preprocess(v=>typeof v==="string"&&v.trim()===""?undefined:v,z.string().min(32).optional()),
+  /** Operator-provisioned webhook secret; absent means no webhook delivery. */
+  WEBHOOK_SIGNING_SECRET: z.preprocess(v=>typeof v==="string"&&v.trim()===""?undefined:v,z.string().min(32).optional()),
   /** Optional OpenRouter API Key for free multi-provider model fallback. */
   OPENROUTER_API_KEY: z.preprocess(
     (val) => (typeof val === "string" && val.trim() === "" ? undefined : val),

@@ -107,8 +107,9 @@ export interface ReportItem {
   ideaText: string;
   headline: string;
   verdict: string;
-  overallAdoptionLow: number;
-  overallAdoptionHigh: number;
+  overallAdoptionLow: number | null;
+  overallAdoptionHigh: number | null;
+  segments: {stance:string;sizePct:number}[];
   priceSensitivity: any;
   actionPlan: any;
   consensusMetrics: any;
@@ -129,7 +130,7 @@ export async function getUserSimulations(userId: string): Promise<SimulationJobS
               i.raw_text as idea_text,
               r.summary_json
          FROM simulation_jobs j
-         JOIN ideas i ON i.id = j.idea_id
+         JOIN ideas i ON i.id = j.idea_id AND i.user_id = j.user_id
          LEFT JOIN reports r ON r.job_id = j.id
         WHERE j.user_id = $1
         ORDER BY j.created_at DESC`,
@@ -173,6 +174,7 @@ export async function getUserSimulations(userId: string): Promise<SimulationJobS
         fatalDealbreakers: dealbreakers,
         actionPlan: summary.actionPlan || null,
         consensusMetrics: summary.consensusMetrics || null,
+        segments: Array.isArray(summary.segments)?summary.segments:[],
         priceSensitivity: summary.priceSensitivity || null,
       };
     });
@@ -191,9 +193,9 @@ export async function getUserPersonas(userId: string): Promise<PersonaItem[]> {
               c.label as cluster_label
          FROM personas p
          JOIN simulation_jobs j ON j.id = p.job_id
-         JOIN ideas i ON i.id = j.idea_id
+         JOIN ideas i ON i.id = j.idea_id AND i.user_id = j.user_id
          LEFT JOIN reports r ON r.job_id = j.id
-         LEFT JOIN clusters c ON c.id = p.cluster_id
+         LEFT JOIN clusters c ON c.id = p.cluster_id AND c.job_id = p.job_id
         WHERE j.user_id = $1
         ORDER BY p.created_at DESC
         LIMIT 150`,
@@ -239,7 +241,7 @@ export async function getUserReports(userId: string): Promise<ReportItem[]> {
               j.share_token, i.raw_text as idea_text
          FROM reports r
          JOIN simulation_jobs j ON j.id = r.job_id
-         JOIN ideas i ON i.id = j.idea_id
+         JOIN ideas i ON i.id = j.idea_id AND i.user_id = j.user_id
         WHERE j.user_id = $1
           AND j.status = 'completed'
         ORDER BY r.generated_at DESC`,
@@ -254,8 +256,9 @@ export async function getUserReports(userId: string): Promise<ReportItem[]> {
         ideaText: r.idea_text,
         headline: summary.headline || "Market Analysis",
         verdict: summary.headline || "Evaluated",
-        overallAdoptionLow: Number(summary.overallAdoptionLow ?? 10),
-        overallAdoptionHigh: Number(summary.overallAdoptionHigh ?? 25),
+        overallAdoptionLow: typeof summary.overallAdoptionLow==="number"?summary.overallAdoptionLow:null,
+        overallAdoptionHigh: typeof summary.overallAdoptionHigh==="number"?summary.overallAdoptionHigh:null,
+        segments: Array.isArray(summary.segments)?summary.segments:[],
         priceSensitivity: summary.priceSensitivity || null,
         actionPlan: summary.actionPlan || null,
         consensusMetrics: summary.consensusMetrics || null,
@@ -318,13 +321,13 @@ export async function getUserDashboardData(userId: string): Promise<{
       }
     }
     const sortedObjections = Object.entries(objectionCounts).sort((a, b) => b[1] - a[1]);
-    const topConcern = sortedObjections[0]?.[0] || "Pricing & switching friction from free alternatives";
+    const topConcern = sortedObjections[0]?.[0] || "No objections recorded";
 
     // Real recommended next step from latest report
     const latestReportWithAction = reports.find((r) => r.actionPlan?.cheapestValidationExperiment);
     const recommendedNextStep =
       latestReportWithAction?.actionPlan?.cheapestValidationExperiment ||
-      "Run targeted 15-minute interviews with high-intent personas to test pricing resistance";
+      "No experiment recorded yet";
 
     const totalSimulations = simulations.length;
     const activeCount = simulations.filter((s) => s.status !== "completed" && s.status !== "failed").length;
@@ -355,12 +358,13 @@ export async function getUserDashboardData(userId: string): Promise<{
     const earlyPct = Math.round((earlyCount / denom) * 100);
     const skepticPct = Math.round((skepticCount / denom) * 100);
     const pricePct = Math.round((priceCount / denom) * 100);
-    const pragmaticPct = Math.max(0, 100 - earlyPct - skepticPct - pricePct);
+    const pragmaticPct = totalPersonas ? Math.max(0, 100 - earlyPct - skepticPct - pricePct) : 0;
 
     // Sentiment derived from completed simulation estimates.
-    const positiveSentiment = avgMarketFit;
-    const neutralSentiment = Math.min(30, Math.max(10, Math.round((avgAdoptionHigh - avgAdoptionLow) * 1.5)));
-    const negativeSentiment = Math.max(0, 100 - positiveSentiment - neutralSentiment);
+    const observed = reports.flatMap(r=>r.segments).filter(x=>["adopt","conditional","reject"].includes(x.stance)&&Number.isFinite(x.sizePct)&&x.sizePct>=0);
+    const weight=observed.reduce((total,s)=>total+s.sizePct,0);
+    const share=(stance:string)=>weight?Math.round(100*observed.filter(s=>s.stance===stance).reduce((total,s)=>total+s.sizePct,0)/weight):0;
+    const positiveSentiment=share("adopt"),neutralSentiment=share("conditional"),negativeSentiment=weight?100-positiveSentiment-neutralSentiment:0;
 
     const analytics: DashboardAnalytics = {
       avgMarketFit,

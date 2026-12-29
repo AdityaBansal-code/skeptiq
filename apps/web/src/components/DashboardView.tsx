@@ -74,6 +74,7 @@ export function DashboardView({
           progress: 100,
           borderClass: "border-stone-200/80 hover:border-stone-300",
         };
+      case "market_recon":
       case "generating_personas":
         return {
           label: "Generating personas",
@@ -433,7 +434,7 @@ export function DashboardView({
 
           {/* Customer Sentiment Card */}
           <div className="rounded-3xl border border-[#eee9e2] bg-white p-5 sm:p-6 shadow-xs space-y-3">
-            <h3 className="text-sm font-bold text-stone-900">Simulated Persona Sentiment</h3>
+            <h3 className="text-sm font-bold text-stone-900">Simulated segment stances</h3>
 
             <div className="space-y-2.5 pt-1">
               <div>

@@ -177,7 +177,7 @@ export async function branchJobAction(
   const debateLevelRaw = (formData.get("debateLevel") as DebateLevel) || "standard";
   const rounds = DEBATE_LEVELS[debateLevelRaw]?.rounds ?? 12;
 
-  if (!parentJobId || !ideaText?.trim()) {
+  if (!parentJobId || !ideaText?.trim() || branchLabel.trim().length > 160) {
     return { ok: false, error: "Missing parent job or idea description." };
   }
 
@@ -193,7 +193,7 @@ export async function branchJobAction(
     const parentRes = await pool.query<{ mode: string; panel_size: number; audience_preset: string }>(
       `SELECT mode, panel_size, coalesce(audience_preset, 'general_consumer') as audience_preset
        FROM simulation_jobs
-       WHERE id = $1 AND user_id = $2
+       WHERE id = $1 AND user_id = $2 AND status='completed'
        LIMIT 1`,
       [parentJobId, user.id]
     );
@@ -252,7 +252,7 @@ export async function cancelJobAction(jobId: string): Promise<{ ok: boolean; err
   try {
     const { rowCount } = await pool.query(
       `UPDATE simulation_jobs
-       SET status = 'failed',
+       SET status = 'failed', current_stage='failed', lease_token=null,
            error = 'Simulation was cancelled by user.',
            completed_at = NOW()
        WHERE id = $1
@@ -270,4 +270,15 @@ export async function cancelJobAction(jobId: string): Promise<{ ok: boolean; err
     console.error("cancelJobAction error:", err);
     return { ok: false, error: "Failed to cancel simulation." };
   }
+}
+
+export async function setShareAction(jobId:string,enabled:boolean):Promise<{ok:boolean;token?:string|null;error?:string}> {
+  const {data:{user}}=await (await createClient()).auth.getUser();
+  if(!user)return {ok:false,error:"Not signed in."};
+  try {
+    const {rows}=await pool.query<{share_token:string|null}>(
+      `UPDATE simulation_jobs SET share_token=CASE WHEN $3 THEN coalesce(share_token,encode(gen_random_bytes(24),'hex')) ELSE null END
+       WHERE id=$1 AND user_id=$2 AND status='completed' RETURNING share_token`,[jobId,user.id,enabled]);
+    return rows[0]?{ok:true,token:rows[0].share_token}:{ok:false,error:"Report not found."};
+  }catch{return {ok:false,error:"Could not update sharing."};}
 }

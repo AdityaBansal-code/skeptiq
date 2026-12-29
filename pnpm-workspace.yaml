@@ -10,3 +10,10 @@ allowBuilds:
   "@tailwindcss/oxide": true
   sharp: true
   protobufjs: true
+  onnxruntime-node: false
+
+# Targeted compatible security updates. CPU ONNX binaries are bundled.
+overrides:
+  "postcss@8.4.31": 8.5.28
+  "source-map-js@1.2.1": 1.2.2
+  "semver@7.8.5": 7.8.6

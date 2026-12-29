@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { pool } from "@/lib/db";
@@ -7,7 +8,7 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const jobId = searchParams.get("jobId");
-  if (!jobId) {
+  if (!jobId || !z.string().uuid().safeParse(jobId).success) {
     return NextResponse.json({ error: "Missing jobId" }, { status: 400 });
   }
 
@@ -33,7 +34,7 @@ export async function GET(request: Request) {
     }>(
       `SELECT id, status, panel_size, coalesce(rounds, 12) as rounds, debate_level, created_at, started_at, heartbeat_at
        FROM simulation_jobs
-       WHERE id = $1 AND (user_id = $2 OR share_token IS NOT NULL)`,
+       WHERE id = $1 AND user_id = $2`,
       [jobId, user.id]
     );
 
@@ -71,12 +72,12 @@ export async function GET(request: Request) {
       Math.round(8 + (panelSize * 1.0) + (panelSize * 2.2) + 5 + (rounds * 2.2) + 15)
     );
 
-    const createdAtMs = new Date(job.created_at).getTime();
+    const createdAtMs = new Date(job.started_at ?? job.created_at).getTime();
     const nowMs = Date.now();
     const elapsedSeconds = Math.max(0, Math.floor((nowMs - createdAtMs) / 1000));
 
     let estimatedSecondsRemaining = Math.max(0, estimatedSecondsTotal - elapsedSeconds);
-    if (job.status === "completed") {
+    if (job.status === "completed" || job.status === "failed") {
       estimatedSecondsRemaining = 0;
     } else if (job.status === "queued") {
       // If queued with jobs ahead, add estimated wait time
@@ -91,7 +92,7 @@ export async function GET(request: Request) {
 
     // Check if worker heartbeat in DB is fresh (within 90s)
     const latestHeartbeatRes = await pool.query<{ heartbeat_at: string | null }>(
-      `SELECT max(heartbeat_at) as heartbeat_at FROM simulation_jobs`
+      `SELECT max(heartbeat_at) as heartbeat_at FROM simulation_jobs WHERE status NOT IN ('queued','completed','failed')`
     );
     const latestHb = latestHeartbeatRes.rows[0]?.heartbeat_at;
     const isDbWorkerActive = latestHb

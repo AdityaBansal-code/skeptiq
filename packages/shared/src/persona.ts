@@ -87,7 +87,7 @@ const preprocessToStringArray = z.preprocess((val) => {
   return val;
 }, z.array(z.string().min(1)).min(1));
 
-export const personaProfileSchema: z.ZodType<PersonaProfile, z.ZodTypeDef, unknown> = z.object({
+export const personaProfileSchema: z.ZodType<PersonaProfile, unknown> = z.object({
   name: z.string().min(1),
   archetype: z.string().min(1),
   demographics: preprocessToString,
@@ -107,7 +107,6 @@ export interface PersonaGenerationResult {
 
 export const personaGenerationResultSchema: z.ZodType<
   PersonaGenerationResult,
-  z.ZodTypeDef,
   unknown
 > = z.object({
   personas: z.array(personaProfileSchema).min(1).max(50),

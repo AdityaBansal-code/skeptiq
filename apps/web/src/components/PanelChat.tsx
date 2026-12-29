@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, type FormEvent } from "react";
+import { useState, useEffect, useRef, type FormEvent } from "react";
 
 export interface ChatPersona {
   id: string;
@@ -36,6 +36,7 @@ export function PanelChat({ jobId, personas }: PanelChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
+  const request = useRef<{key:string;id:string}|null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -61,6 +62,8 @@ export function PanelChat({ jobId, personas }: PanelChatProps) {
     e.preventDefault();
     if (!question.trim() || loading) return;
 
+    const key = JSON.stringify([jobId,selectedPersonaId,question.trim()]);
+    if (request.current?.key !== key) request.current = {key,id:crypto.randomUUID()};
     setLoading(true);
     setError(null);
 
@@ -70,18 +73,21 @@ export function PanelChat({ jobId, personas }: PanelChatProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           jobId,
+          requestId:request.current.id,
           personaId: selectedPersonaId || undefined,
           question: question.trim(),
         }),
       });
 
       if (!res.ok) {
+        if (res.status === 422 || res.status === 400) request.current = null;
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || `Error ${res.status}`);
       }
 
       const newMsg = await res.json();
-      setMessages((prev) => [...prev, newMsg]);
+      setMessages((prev) => prev.some(m=>m.id===newMsg.id)?prev:[...prev,newMsg]);
+      request.current=null;
       setQuestion("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -136,12 +142,12 @@ export function PanelChat({ jobId, personas }: PanelChatProps) {
             Target Respondent
           </label>
           <select
-            id="target-respondent"
+            id="target-respondent" disabled={loading}
             value={selectedPersonaId}
             onChange={(e) => setSelectedPersonaId(e.target.value)}
             className="w-full rounded-xl border border-zinc-200 bg-zinc-50/70 p-2.5 text-xs font-medium text-zinc-800 outline-none focus:border-zinc-900 focus:bg-white transition-colors"
           >
-            <option value="">Lead Skeptic (Auto-selected)</option>
+            <option value="">Panel member (auto-selected)</option>
             {personas.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name} — {p.occupation}
@@ -206,7 +212,7 @@ export function PanelChat({ jobId, personas }: PanelChatProps) {
       )}
 
       {error ? (
-        <div className="rounded-xl bg-red-50 p-3 text-xs text-red-700 border border-red-200 font-medium">
+        <div role="alert" className="rounded-xl bg-red-50 p-3 text-xs text-red-700 border border-red-200 font-medium">
           {error}
         </div>
       ) : null}
@@ -214,7 +220,7 @@ export function PanelChat({ jobId, personas }: PanelChatProps) {
       <form onSubmit={handleAsk} className="flex gap-2 pt-1">
         <label htmlFor="panel-question" className="sr-only">Question for the panel</label>
         <input
-          id="panel-question"
+          id="panel-question" maxLength={1000}
           type="text"
           value={question}
           onChange={(e) => setQuestion(e.target.value)}

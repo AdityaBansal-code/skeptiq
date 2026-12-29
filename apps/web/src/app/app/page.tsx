@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 
 const ACTIVE_STATUSES = new Set([
   "queued",
+  "market_recon",
   "generating_personas",
   "independent_phase",
   "clustering",

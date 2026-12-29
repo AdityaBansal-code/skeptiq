@@ -59,10 +59,11 @@ export interface PersonaRow {
   };
 }
 
-const STEPS = ["queued", ...PIPELINE_PHASES] as const;
+const STEPS = PIPELINE_PHASES;
 
 const LABELS: Record<JobStatus, string> = {
   queued: "Queued",
+  market_recon: "Market recon",
   generating_personas: "Personas",
   independent_phase: "Independent",
   clustering: "Clustering",
@@ -119,151 +120,51 @@ export function JobLiveView({ initialJob, ideaText }: { initialJob: JobRow; idea
   const presetConfig = AUDIENCE_PRESETS[presetKey];
   const presetLabel = presetConfig?.label || job.audience_preset || "General Market";
 
-  // 1. Initial fetch & Realtime subscriptions
+  // Reconcile whole snapshots, including removals when a failed attempt restarts.
+  // Realtime events trigger a refresh; polling remains a bounded fallback.
   useEffect(() => {
     const supabase = createClient();
-
-    // Fetch existing personas & turns
-    void supabase
-      .from("personas")
-      .select("id, profile")
-      .eq("job_id", job.id)
-      .then(({ data }) => {
-        if (data) {
-          const map = new Map<string, PersonaRow>();
-          for (const p of data as PersonaRow[]) map.set(p.id, p);
-          setPersonas(map);
+    const id = job.id;
+    let stopped=false, running=false, again=false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function refresh() {
+      if(stopped) return;
+      if(running){again=true;return;}
+      running=true;
+      if(timer)clearTimeout(timer);
+      let terminal=false;
+      try {
+        const {data: raw}=await supabase.from("simulation_jobs").select("id,status,mode,panel_size,rounds,debate_level,audience_preset,seed,input_tokens,output_tokens,error,created_at,share_token,parent_job_id,branch_label").eq("id",id).single();
+        const [people,dialogue]=await Promise.all([
+          supabase.from("personas").select("id,profile").eq("job_id",id),
+          supabase.from("turns").select("id,persona_id,phase,round_number,content,created_at").eq("job_id",id).order("created_at",{ascending:true})
+        ]);
+        if(stopped)return;
+        if(people.data)setPersonas(new Map((people.data as PersonaRow[]).map(p=>[p.id,p])));
+        if(dialogue.data)setTurns(dialogue.data as TurnRow[]);
+        if(raw){
+          const updated=raw as JobRow;setJob(updated);
+          terminal=isTerminal(updated.status);
+          if(updated.status==="completed"){
+            const {data}=await supabase.from("reports").select("summary_json").eq("job_id",id).single();
+            if(!stopped&&data?.summary_json)setReport(data.summary_json as ReportSummary);
+            else terminal=false;
+          } else setReport(null);
         }
-      });
-
-    void supabase
-      .from("turns")
-      .select("id, persona_id, phase, round_number, content, created_at")
-      .eq("job_id", job.id)
-      .order("created_at", { ascending: true })
-      .then(({ data }) => {
-        if (data) setTurns(data as TurnRow[]);
-      });
-
-    // Fetch report if already completed
-    if (job.status === "completed") {
-      void supabase
-        .from("reports")
-        .select("summary_json")
-        .eq("job_id", job.id)
-        .single()
-        .then(({ data }) => {
-          if (data?.summary_json) setReport(data.summary_json as ReportSummary);
-        });
+      } finally {
+        running=false;
+        if(!stopped){
+          if(again){again=false;timer=setTimeout(refresh,300);}
+          else if(!terminal)timer=setTimeout(refresh,4000);
+        }
+      }
     }
-
-    // Realtime subscription to job updates
-    const jobChannel = supabase
-      .channel(`job:${job.id}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "UPDATE",
-          schema: "public",
-          table: "simulation_jobs",
-          filter: `id=eq.${job.id}`,
-        },
-        (payload) => {
-          const updated = payload.new as JobRow;
-          setJob(updated);
-          if (updated.status === "completed") {
-            void supabase
-              .from("reports")
-              .select("summary_json")
-              .eq("job_id", job.id)
-              .single()
-              .then(({ data }) => {
-                if (data?.summary_json) setReport(data.summary_json as ReportSummary);
-              });
-          }
-        }
-      )
+    void refresh();
+    const channel=supabase.channel(`job-snapshot:${id}`)
+      .on("postgres_changes",{event:"UPDATE",schema:"public",table:"simulation_jobs",filter:`id=eq.${id}`},()=>void refresh())
       .subscribe();
-
-    // Realtime subscription to live turns
-    const turnsChannel = supabase
-      .channel(`job:${job.id}:turns`)
-      .on(
-        "postgres_changes",
-        {
-          event: "INSERT",
-          schema: "public",
-          table: "turns",
-          filter: `job_id=eq.${job.id}`,
-        },
-        (payload) => {
-          const newTurn = payload.new as TurnRow;
-          setTurns((prev) => (prev.some((t) => t.id === newTurn.id) ? prev : [...prev, newTurn]));
-        }
-      )
-      .subscribe();
-
-    return () => {
-      void supabase.removeChannel(jobChannel);
-      void supabase.removeChannel(turnsChannel);
-    };
-  }, [job.id]);
-
-  // 2. Active Polling Fallback
-  useEffect(() => {
-    if (isTerminal(job.status)) return;
-    const supabase = createClient();
-
-    const interval = setInterval(async () => {
-      // Poll job status
-      const { data: jobData } = await supabase
-        .from("simulation_jobs")
-        .select("id, status, mode, panel_size, rounds, debate_level, audience_preset, seed, input_tokens, output_tokens, error, created_at, share_token, parent_job_id, branch_label")
-        .eq("id", job.id)
-        .single();
-      if (jobData) {
-        const updated = jobData as JobRow;
-        setJob((prev) => (prev.status !== updated.status || prev.error !== updated.error ? updated : prev));
-        if (updated.status === "completed" && !report) {
-          const { data: reportData } = await supabase
-            .from("reports")
-            .select("summary_json")
-            .eq("job_id", job.id)
-            .single();
-          if (reportData?.summary_json) setReport(reportData.summary_json as ReportSummary);
-        }
-      }
-
-      // Poll personas if not yet loaded
-      if (personas.size === 0) {
-        const { data: personaData } = await supabase
-          .from("personas")
-          .select("id, profile")
-          .eq("job_id", job.id);
-        if (personaData && personaData.length > 0) {
-          const map = new Map<string, PersonaRow>();
-          for (const p of personaData as PersonaRow[]) map.set(p.id, p);
-          setPersonas(map);
-        }
-      }
-
-      // Poll turns
-      const { data: turnsData } = await supabase
-        .from("turns")
-        .select("id, persona_id, phase, round_number, content, created_at")
-        .eq("job_id", job.id)
-        .order("created_at", { ascending: true });
-      if (turnsData && turnsData.length > 0) {
-        setTurns((prev) => {
-          const existingIds = new Set(prev.map((t) => t.id));
-          const hasNew = (turnsData as TurnRow[]).some((t) => !existingIds.has(t.id));
-          return hasNew ? (turnsData as TurnRow[]) : prev;
-        });
-      }
-    }, 1500);
-
-    return () => clearInterval(interval);
-  }, [job.id, job.status, report, personas.size]);
+    return ()=>{stopped=true;if(timer)clearTimeout(timer);void supabase.removeChannel(channel);};
+  },[job.id]);
 
   // 3. Queue status & Estimated duration polling
   useEffect(() => {
@@ -399,7 +300,7 @@ export function JobLiveView({ initialJob, ideaText }: { initialJob: JobRow; idea
                 >
                   <span>JSON</span>
                 </a>
-                {job.share_token && <ShareButton shareToken={job.share_token} />}
+                <ShareButton jobId={job.id} shareToken={job.share_token} />
                 <BranchModal parentJobId={job.id} originalIdeaText={ideaText || ""} />
               </>
             ) : !terminal ? (
@@ -445,7 +346,7 @@ export function JobLiveView({ initialJob, ideaText }: { initialJob: JobRow; idea
                   ? queueStatus?.jobsAhead === 0
                     ? "Next in line — simulation worker is picking up this job"
                     : `${queueStatus?.jobsAhead} job(s) ahead in line`
-                  : "Synthesizing collective cognitive deliberation"}
+                  : "Analysing fictional panel responses"}
               </span>
             </div>
 
@@ -681,7 +582,7 @@ export function JobLiveView({ initialJob, ideaText }: { initialJob: JobRow; idea
                   <div className="mt-1.5 h-1.5 w-full bg-zinc-800 rounded-full overflow-hidden">
                     <div
                       className="h-full bg-emerald-400 rounded-full"
-                      style={{ width: `${Math.min(100, Math.max(10, report.overallAdoptionHigh))}%` }}
+                      style={{ width: `${Math.min(100, Math.max(0, report.overallAdoptionHigh))}%` }}
                     />
                   </div>
                 </div>

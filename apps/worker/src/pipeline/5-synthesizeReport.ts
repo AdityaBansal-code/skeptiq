@@ -5,134 +5,17 @@ import {
   type VanWestendorpPricing,
 } from "@repo/shared";
 import { GROQ_MODELS, jsonCompletion, TokenTracker } from "../ai/groq.js";
-import { pool } from "../db.js";
+import { jobPool as pool, assertActiveLease, LeaseLostError, ParentAccessError } from "../lease.js";
 import { logger } from "../logger.js";
+import { EMBEDDING_VERSION } from "../ai/embedding.js";
 import type { PersonaRecord } from "./1-generatePersonas.js";
 import type { IndependentReaction } from "./2-independentReactions.js";
 import type { ClusterRecord } from "./3-clustering.js";
 import type { CrossTalkTurn } from "./4-crossTalk.js";
 
-export function calculateVanWestendorpPSM(
-  reactions: IndependentReaction[]
-): PriceSensitivity | undefined {
-  const validPricings = reactions
-    .map((r) => r.pricing)
-    .filter((p): p is VanWestendorpPricing => Boolean(p && p.tooExpensive > 0));
-
-  if (validPricings.length < 2) return undefined;
-
-  const currency = validPricings[0]?.currency || "USD";
-  const n = validPricings.length;
-
-  const tooCheaps = validPricings.map((p) => p.tooCheap).sort((a, b) => a - b);
-  const bargains = validPricings.map((p) => p.bargain).sort((a, b) => a - b);
-  const expensives = validPricings.map((p) => p.expensive).sort((a, b) => a - b);
-  const tooExpensives = validPricings.map((p) => p.tooExpensive).sort((a, b) => a - b);
-
-  const minPrice = Math.min(...tooCheaps, ...bargains, ...expensives, ...tooExpensives);
-  const maxPrice = Math.max(...tooCheaps, ...bargains, ...expensives, ...tooExpensives);
-
-  if (maxPrice <= 0) return undefined;
-
-  // Evaluate across a fine-grained grid (500 steps) for smooth continuous intersections
-  const STEPS = 500;
-  const stepSize = Math.max(0.01, (maxPrice - minPrice) / STEPS);
-  const grid: number[] = [];
-  for (let p = minPrice; p <= maxPrice + stepSize / 2; p += stepSize) {
-    grid.push(Number(p.toFixed(2)));
-  }
-
-  function getCDF(price: number) {
-    // Too Cheap (Reversed CDF: % of respondents who believe price <= p is suspiciously cheap)
-    const pctTooCheap = tooCheaps.filter((p) => price <= p).length / n;
-    // Bargain (Reversed CDF: % of respondents who believe price <= p is a bargain)
-    const pctBargain = bargains.filter((p) => price <= p).length / n;
-    // Expensive (Normal CDF: % of respondents who believe price >= p is expensive)
-    const pctExpensive = expensives.filter((p) => price >= p).length / n;
-    // Too Expensive (Normal CDF: % of respondents who believe price >= p is prohibitively expensive)
-    const pctTooExpensive = tooExpensives.filter((p) => price >= p).length / n;
-    return { pctTooCheap, pctBargain, pctExpensive, pctTooExpensive };
-  }
-
-  // 1. Point of Marginal Cheapness (PMC): Intersection of Too Cheap & Expensive
-  let pmc = grid[0]!;
-  let minPmcDiff = Infinity;
-
-  // 2. Optimal Price Point (OPP): Intersection of Too Cheap & Too Expensive
-  let opp = grid[0]!;
-  let minOppDiff = Infinity;
-
-  // 3. Indifference Price Point (IPP): Intersection of Bargain & Expensive
-  let ipp = grid[0]!;
-  let minIppDiff = Infinity;
-
-  // 4. Point of Marginal Expensiveness (PME): Intersection of Bargain & Too Expensive
-  let pme = grid[grid.length - 1]!;
-  let minPmeDiff = Infinity;
-
-  for (const price of grid) {
-    const { pctTooCheap, pctBargain, pctExpensive, pctTooExpensive } = getCDF(price);
-
-    // PMC: Too Cheap (descending) crosses Expensive (ascending)
-    const pmcDiff = Math.abs(pctTooCheap - pctExpensive);
-    if (pmcDiff < minPmcDiff) {
-      minPmcDiff = pmcDiff;
-      pmc = price;
-    }
-
-    // OPP: Too Cheap (descending) crosses Too Expensive (ascending)
-    const oppDiff = Math.abs(pctTooCheap - pctTooExpensive);
-    if (oppDiff < minOppDiff) {
-      minOppDiff = oppDiff;
-      opp = price;
-    }
-
-    // IPP: Bargain (descending) crosses Expensive (ascending)
-    const ippDiff = Math.abs(pctBargain - pctExpensive);
-    if (ippDiff < minIppDiff) {
-      minIppDiff = ippDiff;
-      ipp = price;
-    }
-
-    // PME: Bargain (descending) crosses Too Expensive (ascending)
-    const pmeDiff = Math.abs(pctBargain - pctTooExpensive);
-    if (pmeDiff < minPmeDiff) {
-      minPmeDiff = pmeDiff;
-      pme = price;
-    }
-  }
-
-  // Guarantee monotonic sanity ordering: PMC <= OPP <= IPP <= PME
-  const orderedPmc = Math.min(pmc, opp);
-  const orderedOpp = Math.max(orderedPmc, Math.min(opp, ipp));
-  const orderedIpp = Math.max(orderedOpp, Math.min(ipp, pme));
-  const orderedPme = Math.max(orderedIpp, pme);
-
-  const rangeLow = Math.min(orderedPmc, orderedOpp);
-  const rangeHigh = Math.max(orderedPme, orderedIpp);
-
-  const roundPrice = (val: number) => (val >= 10 ? Math.round(val) : Number(val.toFixed(1)));
-
-  const finalOpp = roundPrice(orderedOpp);
-  const finalIpp = roundPrice(orderedIpp);
-  const finalPmc = roundPrice(orderedPmc);
-  const finalPme = roundPrice(orderedPme);
-  const finalLow = roundPrice(rangeLow);
-  const finalHigh = roundPrice(rangeHigh);
-
-  const priceRecommendation = `Optimal Price Point (OPP) is ${currency} ${finalOpp.toLocaleString()} (Indifference Point: ${currency} ${finalIpp.toLocaleString()}). The acceptable market pricing band is ${currency} ${finalLow.toLocaleString()} to ${currency} ${finalHigh.toLocaleString()}. Pricing above ${currency} ${finalHigh.toLocaleString()} triggers immediate buyer rejection.`;
-
-  return {
-    optimalPricePoint: finalOpp,
-    indifferencePricePoint: finalIpp,
-    pointOfMarginalCheapness: finalPmc,
-    pointOfMarginalExpensiveness: finalPme,
-    acceptableRangeLow: finalLow,
-    acceptableRangeHigh: finalHigh,
-    currency,
-    priceRecommendation,
-    sampleSize: n,
-  };
+import { calculateSyntheticPriceSensitivity } from "./price-sensitivity.js";
+export function calculateVanWestendorpPSM(reactions:IndependentReaction[]): PriceSensitivity|undefined {
+  return calculateSyntheticPriceSensitivity(reactions.flatMap(r=>r.pricing?[r.pricing]:[]));
 }
 
 export async function synthesizeReport(
@@ -166,14 +49,21 @@ export async function synthesizeReport(
   if (parentJobId) {
     try {
       const { rows } = await pool.query<{ summary_json: ReportSummary }>(
-        `SELECT summary_json FROM reports WHERE job_id = $1`,
-        [parentJobId]
+        `SELECT r.summary_json FROM simulation_jobs child
+         JOIN simulation_jobs parent ON parent.id=child.parent_job_id
+           AND parent.user_id=child.user_id AND parent.status='completed'
+         JOIN ideas source_idea ON source_idea.id=parent.idea_id AND source_idea.user_id=parent.user_id
+         LEFT JOIN reports r ON r.job_id=parent.id
+         WHERE child.id=$1 AND parent.id=$2`,
+        [jobId,parentJobId]
       );
+      if (!rows[0]) throw new ParentAccessError();
       if (rows[0]?.summary_json) {
         parentReport = rows[0].summary_json;
         logger.info("loaded parent report for pivot delta comparison", { parentJobId });
       }
     } catch (err) {
+      if(err instanceof LeaseLostError || err instanceof ParentAccessError) throw err;
       logger.warn("failed to fetch parent report for delta comparison", { error: String(err) });
     }
   }
@@ -231,7 +121,7 @@ CRITICAL METHODOLOGICAL RULES:
 2. Highlight honest friction: Identify dealbreakers, unit economic doubts, and structural barriers.
 3. Every segment must have adoptionLikelihoodLow <= adoptionLikelihoodHigh.
 4. overallAdoptionLow MUST be <= overallAdoptionHigh.
-5. The panelSizeEffective must be ${personas.length}.
+5. Segment labels MUST exactly match the provided cluster labels (one segment per cluster). The panelSizeEffective must be ${personas.length}.
 6. ACTION PLAN: You MUST formulate a concrete, decisive next-step validation roadmap ("actionPlan") that identifies the riskiest assumption, the cheapest test experiment to run with real human users, target interview profile, and exact invalidation threshold.
 7. EVIDENCE CLAIMS: Provide 2 to 4 auditable claims ("evidenceClaims") citing specific persona names and verbatim excerpts from the dialogue.
 ${
@@ -332,6 +222,7 @@ ${crossTalkDigest}
 
 Produce the comprehensive validation report JSON based on the simulated panel.`;
 
+  await assertActiveLease();
   const report = await jsonCompletion({
     model: GROQ_MODELS.REASONING,
     messages: [
@@ -348,10 +239,40 @@ Produce the comprehensive validation report JSON based on the simulated panel.`;
     report.pivotDelta.parentJobId = parentJobId || undefined;
   }
 
-  // Attach computed PSM and cognitive biases
-  if (priceSensitivity) {
-    report.priceSensitivity = priceSensitivity;
+  // Numerical fields we can measure come from stored simulation artifacts, not model guesses.
+  report.panelSizeEffective = personas.length;
+  const normalize=(value:string)=>value.trim().replace(/\s+/g," ").toLowerCase();
+  const sources=[...reactions.map(r=>({name:r.personaName,content:r.content})),
+    ...crossTalkTurns.map(t=>({name:personaMap.get(t.personaId)?.profile.name||"",content:t.content}))];
+  const names=new Set(sources.map(s=>normalize(s.name)));
+  const exactExcerpt=(excerpt:string)=>sources.find(s=>normalize(s.content).includes(normalize(excerpt.replace(/^["']|["']$/g,""))));
+  report.evidenceClaims=report.evidenceClaims.flatMap(claim=>{
+    const source=exactExcerpt(claim.verbatimExcerpt);
+    if(!source || !normalize(claim.verbatimExcerpt))return [];
+    const supporting=claim.supportingPersonaNames.filter(name=>names.has(normalize(name)));
+    if(!supporting.some(name=>normalize(name)===normalize(source.name)))return [];
+    return [{...claim,supportingPersonaNames:supporting,
+      opposingPersonaNames:claim.opposingPersonaNames.filter(name=>names.has(normalize(name)))}];
+  });
+  for(const segment of report.segments){
+    const cluster=clusters.find(c=>normalize(c.label)===normalize(segment.label));
+    if(!cluster)throw new Error("Report segment labels must match the generated clusters.");
+    segment.sizePct=100*cluster.size/Math.max(1,personas.length);
+    segment.notableQuotes=segment.notableQuotes.filter(q=>Boolean(exactExcerpt(q)));
   }
+  if(report.segments.length!==clusters.length || new Set(report.segments.map(s=>normalize(s.label))).size!==clusters.length)
+    throw new Error("Report must describe each generated cluster exactly once.");
+  // Never display a provider-invented pricing figure when survey thresholds
+  // are missing or incomparable.
+  delete report.priceSensitivity;
+  if(priceSensitivity) report.priceSensitivity=priceSensitivity;
+  else report.caveats.push("Insufficient comparable simulated pricing responses; no pricing range was estimated.");
+  report.embeddingVersion = EMBEDDING_VERSION;
+  if(parentReport && parentReport.embeddingVersion !== EMBEDDING_VERSION)
+    report.caveats.push("The parent run used a different or unrecorded embedding runtime. Compare this simulated result directionally; numerical scores are not directly equivalent.");
+  report.caveats.push("All adoption ranges and persona statements are synthetic, uncalibrated hypotheses, not measured demand.");
+  report.caveats.push("Based on "+personas.length+" successful persona reactions and "+crossTalkTurns.length+" recorded dialogue turns.");
+
   if (cognitiveBiasesEncountered.length > 0) {
     report.cognitiveBiasesEncountered = cognitiveBiasesEncountered;
   }

@@ -1,9 +1,9 @@
 import { z } from "zod";
 import { jsonCompletion, GROQ_MODELS, TokenTracker } from "../ai/groq.js";
 import { embedText } from "../ai/embedding.js";
-import { pool } from "../db.js";
+import { jobPool as pool, assertActiveLease, LeaseLostError } from "../lease.js";
 import { logger } from "../logger.js";
-import { touchHeartbeat } from "../claimJob.js";
+import { validPriceThresholds } from "./price-sensitivity.js";
 import type { PersonaRecord } from "./1-generatePersonas.js";
 import type { VanWestendorpPricing } from "@repo/shared";
 
@@ -64,6 +64,7 @@ export async function runIndependentReactions(
   const CONCURRENCY_LIMIT = 1;
 
   for (let i = 0; i < personas.length; i += CONCURRENCY_LIMIT) {
+    await assertActiveLease();
     const chunk = personas.slice(i, i + CONCURRENCY_LIMIT);
 
     const chunkPromises = chunk.map(async (persona) => {
@@ -100,23 +101,12 @@ Provide your candid evaluation and Van Westendorp Price Sensitivity points in JS
           tracker: options?.tracker,
         });
 
-        const rawPricing = payload.pricing;
-        const sortedPrices = [
-          rawPricing.tooCheap,
-          rawPricing.bargain,
-          rawPricing.expensive,
-          rawPricing.tooExpensive,
-        ]
-          .map((v) => Math.max(0, Number(v) || 0))
-          .sort((a, b) => a - b);
-
-        const sanitizedPricing: VanWestendorpPricing = {
-          tooCheap: sortedPrices[0] ?? 0,
-          bargain: sortedPrices[1] ?? sortedPrices[0] ?? 0,
-          expensive: sortedPrices[2] ?? sortedPrices[1] ?? 0,
-          tooExpensive: sortedPrices[3] ?? sortedPrices[2] ?? 0,
-          currency: targetCurrency,
-        };
+        // Do not sort contradictory survey thresholds or relabel a different
+        // currency: keep the actual reaction and omit invalid pricing data.
+        const rawPricing = {...payload.pricing,currency:payload.pricing.currency.trim().toUpperCase()};
+        const sanitizedPricing: VanWestendorpPricing | undefined =
+          rawPricing.currency===targetCurrency && validPriceThresholds(rawPricing) ? rawPricing : undefined;
+        await assertActiveLease();
 
         const formattedContent = `${payload.publicReaction}\n\nCore Objection: ${payload.primaryObjection}`;
 
@@ -155,6 +145,7 @@ Provide your candid evaluation and Van Westendorp Price Sensitivity points in JS
           privateReservation: payload.privateReservation,
         };
       } catch (err) {
+        if(err instanceof LeaseLostError) throw err;
         logger.error("persona reaction failed", {
           jobId,
           personaId: persona.id,
@@ -172,7 +163,7 @@ Provide your candid evaluation and Van Westendorp Price Sensitivity points in JS
     for (const res of chunkResults) {
       if (res) reactions.push(res);
     }
-    await touchHeartbeat(jobId);
+    await assertActiveLease();
   }
 
   // Ensure we have a critical mass of reactions

@@ -1,211 +1,163 @@
 import type { JobStatus, AudiencePreset } from "@repo/shared";
+import { randomUUID } from "node:crypto";
 import { pool } from "./db.js";
+import { fencedTransaction, type JobLease } from "./lease.js";
 
-export interface ClaimedJob {
-  id: string;
-  ideaId: string;
-  userId: string;
-  mode: string;
-  panelSize: number;
-  segmentCount: number | null;
-  rounds: number;
-  debateLevel: string;
-  audiencePreset: AudiencePreset;
-  seed: number | null;
-  webhookUrl: string | null;
-  ideaText: string;
-  parentJobId: string | null;
-  branchLabel: string | null;
+export interface ClaimedJob extends JobLease {
+  ideaId: string; userId: string; mode: string; panelSize: number;
+  segmentCount: number | null; rounds: number; debateLevel: string;
+  audiencePreset: AudiencePreset; seed: number | null; webhookUrl: string | null;
+  ideaText: string; parentJobId: string | null; branchLabel: string | null;
 }
-
 interface ClaimRow {
-  id: string;
-  idea_id: string;
-  user_id: string;
-  mode: string;
-  panel_size: number;
-  segment_count: number | null;
-  rounds: number | null;
-  debate_level: string | null;
-  audience_preset: string | null;
-  seed: number | null;
-  webhook_url: string | null;
-  raw_text: string;
-  parent_job_id: string | null;
-  branch_label: string | null;
+  id: string; idea_id: string; user_id: string; mode: string; panel_size: number;
+  segment_count: number | null; rounds: number | null; debate_level: string | null;
+  audience_preset: string | null; seed: number | null; webhook_url: string | null;
+  raw_text: string; parent_job_id: string | null; branch_label: string | null;
 }
 
-/**
- * Atomically claim the oldest queued job. `for update ... skip locked` lets
- * multiple worker instances run safely with no broker (architecture §1): a row
- * another worker already locked is skipped rather than blocked on. The claim
- * and the status flip happen in one transaction so a job can't be double-run.
- * Returns null when the queue is empty.
- */
+/** One atomic claim, plus a unique lease that fences every subsequent mutation. */
 export async function claimNextJob(): Promise<ClaimedJob | null> {
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const { rows } = await client.query<ClaimRow>(
-      `select j.id, j.idea_id, j.user_id, j.mode, j.panel_size, j.segment_count,
-              coalesce(j.rounds, 12) as rounds, coalesce(j.debate_level, 'standard') as debate_level,
-              coalesce(j.audience_preset, 'general_consumer') as audience_preset,
-              j.seed, j.webhook_url,
-              j.parent_job_id, j.branch_label,
-              i.raw_text
-         from simulation_jobs j
-         join ideas i on i.id = j.idea_id
-        where j.status = 'queued'
-        order by j.created_at
-        limit 1
-        for update of j skip locked`,
-    );
-    const row = rows[0];
-    if (!row) {
-      await client.query("commit");
-      return null;
-    }
+    // Legacy versions allowed directly inserted, malformed queued rows. Mark
+    // them terminal without ever reading or cloning another owner's data.
+    await client.query(`
+      with invalid as (
+        select j.id from simulation_jobs j
+        where j.status='queued' and (
+          not exists(select 1 from ideas i where i.id=j.idea_id and i.user_id=j.user_id)
+          or (j.parent_job_id is not null and not exists(
+            select 1 from simulation_jobs p join ideas pi on pi.id=p.idea_id and pi.user_id=p.user_id
+            where p.id=j.parent_job_id and p.user_id=j.user_id and p.status='completed'
+          ))
+        ) for update of j skip locked
+      )
+      update simulation_jobs j set status='failed',current_stage='failed',lease_token=null,
+        error='Invalid simulation ownership or parent reference.',completed_at=now()
+      from invalid where j.id=invalid.id and j.status='queued'
+    `);
+    const {rows} = await client.query<ClaimRow>(
+      `select j.id,j.idea_id,j.user_id,j.mode,j.panel_size,j.segment_count,
+        j.rounds,j.debate_level,j.audience_preset,j.seed,j.webhook_url,j.parent_job_id,j.branch_label,i.raw_text
+       from simulation_jobs j join ideas i on i.id=j.idea_id
+       where j.status='queued' and i.user_id=j.user_id
+         and (j.parent_job_id is null or exists(
+           select 1 from simulation_jobs p join ideas pi on pi.id=p.idea_id and pi.user_id=p.user_id
+           where p.id=j.parent_job_id and p.user_id=j.user_id and p.status='completed'
+         ))
+       order by j.created_at,j.id limit 1 for update of j skip locked`);
+    const row=rows[0];
+    if (!row) { await client.query("commit"); return null; }
+    const leaseToken=randomUUID();
     await client.query(
       `update simulation_jobs
-          set status = 'generating_personas',
-              started_at = now(),
-              heartbeat_at = now(),
-              attempt_count = coalesce(attempt_count, 0) + 1
-        where id = $1`,
-      [row.id],
-    );
+       set status='market_recon',current_stage='market_recon',started_at=now(),heartbeat_at=now(),
+           lease_token=$2,attempt_count=coalesce(attempt_count,0)+1,
+           error=null,completed_at=null,stage_checkpoints='{}'::jsonb,market_context=null
+       where id=$1`,[row.id,leaseToken]);
+    // A crashed attempt restarts from stage one. Clear all old artifacts in
+    // the claim transaction so the live UI never mixes two attempts.
+    for (const table of ["cross_examinations","reports","turns","personas","clusters"]) {
+      await client.query(`delete from ${table} where job_id=$1`,[row.id]);
+    }
     await client.query("commit");
     return {
-      id: row.id,
-      ideaId: row.idea_id,
-      userId: row.user_id,
-      mode: row.mode,
-      panelSize: row.panel_size,
-      segmentCount: row.segment_count,
-      rounds: row.rounds ?? 12,
-      debateLevel: row.debate_level ?? "standard",
-      audiencePreset: (row.audience_preset as AudiencePreset) || "general_consumer",
-      seed: row.seed ?? null,
-      webhookUrl: row.webhook_url ?? null,
-      ideaText: row.raw_text,
-      parentJobId: row.parent_job_id,
-      branchLabel: row.branch_label,
+      id:row.id,leaseToken,ideaId:row.idea_id,userId:row.user_id,mode:row.mode,
+      panelSize:row.panel_size,segmentCount:row.segment_count,rounds:row.rounds??12,
+      debateLevel:row.debate_level??"standard",
+      audiencePreset:(row.audience_preset as AudiencePreset)||"general_consumer",
+      seed:row.seed??null,webhookUrl:row.webhook_url??null,ideaText:row.raw_text,
+      parentJobId:row.parent_job_id,branchLabel:row.branch_label,
     };
   } catch (err) {
-    await client.query("rollback");
+    await client.query("rollback").catch(()=>{});
     throw err;
-  } finally {
-    client.release();
-  }
+  } finally { client.release(); }
 }
 
-export async function touchHeartbeat(jobId: string): Promise<void> {
-  await pool.query(`update simulation_jobs set heartbeat_at = now() where id = $1`, [jobId]);
+export async function touchHeartbeat(lease: JobLease): Promise<void> {
+  await fencedTransaction(lease, async client => {
+    await client.query("update simulation_jobs set heartbeat_at=now() where id=$1",[lease.id]);
+  });
 }
-
 export async function reapStaleJobs(): Promise<number> {
-  const { rowCount } = await pool.query(`
+  const {rowCount}=await pool.query(`
     update simulation_jobs
-       set status = case when attempt_count < 3 then 'queued' else 'failed' end,
-           error = case when attempt_count >= 3 then 'Simulation timed out after 3 unhandled crash recovery attempts.' else error end,
-           completed_at = case when attempt_count >= 3 then now() else completed_at end,
-           started_at = case when attempt_count < 3 then null else started_at end,
-           heartbeat_at = case when attempt_count < 3 then null else heartbeat_at end
-     where status not in ('queued', 'completed', 'failed')
-       and (
-         (heartbeat_at is null and (started_at is null or started_at < now() - interval '3 minutes'))
-         or heartbeat_at < now() - interval '4 minutes'
-         or heartbeat_at > now() + interval '1 minute'
-       )
+      set status=case when attempt_count<3 then 'queued' else 'failed' end,
+          current_stage=case when attempt_count<3 then 'queued' else 'failed' end,
+          lease_token=null,
+          error=case when attempt_count>=3 then 'Simulation timed out after 3 recovery attempts.' else null end,
+          completed_at=case when attempt_count>=3 then now() else null end,
+          started_at=case when attempt_count<3 then null else started_at end,
+          heartbeat_at=case when attempt_count<3 then null else heartbeat_at end
+    where status not in ('queued','completed','failed') and (
+      (heartbeat_at is null and (started_at is null or started_at<now()-interval '3 minutes'))
+      or heartbeat_at<now()-interval '4 minutes'
+      or heartbeat_at>now()+interval '1 minute'
+    )
   `);
-  return rowCount ?? 0;
+  return rowCount??0;
+}
+export async function addJobTokens(lease: JobLease,inputTokens:number,outputTokens:number):Promise<void>{
+  if (inputTokens===0&&outputTokens===0) return;
+  await fencedTransaction(lease,async client=>{
+    await client.query(
+      "update simulation_jobs set input_tokens=input_tokens+$2,output_tokens=output_tokens+$3 where id=$1",
+      [lease.id,inputTokens,outputTokens]);
+  });
+}
+export async function recordStageCheckpoint(lease:JobLease,stage:string):Promise<void>{
+  await fencedTransaction(lease,async client=>{
+    await client.query(`update simulation_jobs set stage_checkpoints=stage_checkpoints||$2::jsonb,
+        heartbeat_at=now() where id=$1`,[lease.id,JSON.stringify({[stage]:{completedAt:new Date().toISOString()}})]);
+  });
 }
 
-export async function addJobTokens(jobId: string, inputTokens: number, outputTokens: number): Promise<void> {
-  if (inputTokens === 0 && outputTokens === 0) return;
-  await pool.query(
-    `update simulation_jobs
-        set input_tokens = input_tokens + $2,
-            output_tokens = output_tokens + $3
-      where id = $1`,
-    [jobId, inputTokens, outputTokens]
-  );
+export async function cleanStageArtifacts(lease:JobLease,stage:string):Promise<void>{
+  await fencedTransaction(lease,async client=>{
+    const id=lease.id;
+    if (stage==="market_recon") {
+      await client.query("update simulation_jobs set market_context=null where id=$1",[id]);
+    } else if (stage==="generating_personas") {
+      for(const table of ["cross_examinations","turns","reports","personas","clusters"]){
+        await client.query(`delete from ${table} where job_id=$1`,[id]);
+      }
+    } else if (stage==="independent_phase") {
+      await client.query("delete from turns where job_id=$1 and phase='independent'",[id]);
+      await client.query("update personas set status='pending' where job_id=$1",[id]);
+    } else if (stage==="clustering") {
+      await client.query("update personas set cluster_id=null where job_id=$1",[id]);
+      await client.query("delete from clusters where job_id=$1",[id]);
+    } else if(stage==="crosstalk_phase"){
+      await client.query("delete from turns where job_id=$1 and phase='crosstalk'",[id]);
+    } else if(stage==="synthesizing"){
+      await client.query("delete from reports where job_id=$1",[id]);
+    }
+  });
 }
-
-export async function recordStageCheckpoint(
-  jobId: string,
-  stage: string,
-  metadata: Record<string, any> = {}
-): Promise<void> {
-  await pool.query(
-    `UPDATE simulation_jobs
-        SET current_stage = $2,
-            stage_checkpoints = stage_checkpoints || $3::jsonb,
-            heartbeat_at = now()
-      WHERE id = $1`,
-    [jobId, stage, JSON.stringify({ [stage]: { completedAt: new Date().toISOString(), ...metadata } })]
-  );
+export async function setJobStatus(lease:JobLease,status:JobStatus):Promise<void>{
+  if (["queued","completed","failed"].includes(status)) throw new Error("Terminal transitions require dedicated functions");
+  await fencedTransaction(lease,async client=>{
+    await client.query("update simulation_jobs set status=$2,current_stage=$2,heartbeat_at=now() where id=$1",[lease.id,status]);
+  });
 }
-
-export async function getStageCheckpoints(jobId: string): Promise<Record<string, any>> {
-  const { rows } = await pool.query<{ stage_checkpoints: Record<string, any> | string }>(
-    `SELECT coalesce(stage_checkpoints, '{}'::jsonb) as stage_checkpoints FROM simulation_jobs WHERE id = $1`,
-    [jobId]
-  );
-  const raw = rows[0]?.stage_checkpoints;
-  if (!raw) return {};
-  return typeof raw === "string" ? JSON.parse(raw) : raw;
+/** Terminal update is compare-and-set. Completion is published before notifications. */
+export async function completeJob(lease:JobLease):Promise<boolean>{
+  const result=await pool.query(`
+    update simulation_jobs set status='completed',current_stage='completed',completed_at=now(),
+      heartbeat_at=now(),lease_token=null,error=null
+    where id=$1 and lease_token=$2 and status='synthesizing'
+      and exists(select 1 from reports where job_id=$1)
+  `,[lease.id,lease.leaseToken]);
+  return Boolean(result.rowCount);
 }
-
-export async function cleanStageArtifacts(jobId: string, stage: string): Promise<void> {
-  if (stage === "market_recon") {
-    await pool.query(`UPDATE simulation_jobs SET market_context = NULL WHERE id = $1`, [jobId]);
-  } else if (stage === "generating_personas") {
-    await pool.query(`DELETE FROM cross_examinations WHERE job_id = $1`, [jobId]);
-    await pool.query(`DELETE FROM turns WHERE job_id = $1`, [jobId]);
-    await pool.query(`DELETE FROM clusters WHERE job_id = $1`, [jobId]);
-    await pool.query(`DELETE FROM reports WHERE job_id = $1`, [jobId]);
-    await pool.query(`DELETE FROM personas WHERE job_id = $1`, [jobId]);
-  } else if (stage === "independent_phase") {
-    await pool.query(`DELETE FROM turns WHERE job_id = $1 AND phase = 'independent'`, [jobId]);
-    await pool.query(`UPDATE personas SET status = 'pending' WHERE job_id = $1`, [jobId]);
-  } else if (stage === "clustering") {
-    await pool.query(`UPDATE personas SET cluster_id = NULL WHERE job_id = $1`, [jobId]);
-    await pool.query(`DELETE FROM clusters WHERE job_id = $1`, [jobId]);
-  } else if (stage === "crosstalk_phase") {
-    await pool.query(`DELETE FROM turns WHERE job_id = $1 AND phase = 'crosstalk'`, [jobId]);
-  } else if (stage === "synthesizing") {
-    await pool.query(`DELETE FROM reports WHERE job_id = $1`, [jobId]);
-  }
-}
-
-export async function isJobCancelled(jobId: string): Promise<boolean> {
-  const { rows } = await pool.query<{ status: string; error: string | null }>(
-    `select status, error from simulation_jobs where id = $1`,
-    [jobId]
-  );
-  const row = rows[0];
-  if (!row) return true;
-  return row.status === "failed" && (row.error?.toLowerCase().includes("cancel") ?? false);
-}
-
-export async function setJobStatus(jobId: string, status: JobStatus): Promise<void> {
-  await pool.query(
-    `update simulation_jobs set status = $2, current_stage = $2, heartbeat_at = now() where id = $1`,
-    [jobId, status]
-  );
-}
-
-export async function completeJob(jobId: string): Promise<void> {
-  await pool.query(
-    `update simulation_jobs set status = 'completed', current_stage = 'completed', completed_at = now(), heartbeat_at = now() where id = $1`,
-    [jobId],
-  );
-}
-
-export async function failJob(jobId: string, message: string): Promise<void> {
-  await pool.query(
-    `update simulation_jobs set status = 'failed', current_stage = 'failed', error = $2, completed_at = now(), heartbeat_at = now() where id = $1`,
-    [jobId, message.slice(0, 2000)],
-  );
+export async function failJob(lease:JobLease,message:string):Promise<boolean>{
+  const result=await pool.query(`
+    update simulation_jobs set status='failed',current_stage='failed',error=$3,
+      completed_at=now(),heartbeat_at=now(),lease_token=null
+    where id=$1 and lease_token=$2 and status not in ('queued','completed','failed')
+  `,[lease.id,lease.leaseToken,message.slice(0,2000)]);
+  return Boolean(result.rowCount);
 }
