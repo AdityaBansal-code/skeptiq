@@ -19,7 +19,7 @@ export default function SampleReport() {
  return <main className="min-h-screen bg-paper text-ink">
   <header className="mx-auto flex max-w-5xl items-center justify-between px-5 py-6 sm:px-8">
    <Link href="/" className="rounded-lg text-sm font-semibold hover:underline">{brandConfig.name} / Home</Link>
-   <Link href="/login" className="rounded-lg bg-coral px-4 py-2.5 text-sm font-semibold hover:bg-coral/85">Start your own</Link>
+   <Link href="/app/new" className="rounded-lg bg-coral px-4 py-2.5 text-sm font-semibold hover:bg-coral/85">Start your own</Link>
   </header>
   <div className="mx-auto max-w-5xl space-y-8 px-5 pb-16 sm:px-8">
    <section className="border-y border-line py-8 sm:py-12">
@@ -66,7 +66,7 @@ export default function SampleReport() {
     <p className="mt-4 text-sm leading-6 text-muted-ink">The worker writes stage outputs to PostgreSQL. The dashboard follows the run and the resulting report links back to statements from its simulated panel. Synthetic evidence helps choose your next real-world test; it does not establish actual demand.</p>
    </section>
    <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-line pt-6">
-    <Link href="/" className="text-sm font-semibold hover:underline">Back to home</Link><Link href="/login" className="rounded-lg bg-coral px-5 py-3 text-sm font-semibold hover:bg-coral/85">Try with your idea</Link>
+    <Link href="/" className="text-sm font-semibold hover:underline">Back to home</Link><Link href="/app/new" className="rounded-lg bg-coral px-5 py-3 text-sm font-semibold hover:bg-coral/85">Try with your idea</Link>
    </footer>
   </div>
  </main>;

@@ -100,7 +100,7 @@ function LoginForm() {
               setError(null);
               setSuccessMsg(null);
             }}
-            className={`rounded-md px-3 py-1 transition-colors ${
+            className={`whitespace-nowrap rounded-md px-3 py-1 transition-colors ${
               mode === "password"
                 ? "bg-surface text-ink shadow-sm"
                 : "text-muted-ink hover:text-ink"
@@ -115,7 +115,7 @@ function LoginForm() {
               setError(null);
               setSuccessMsg(null);
             }}
-            className={`rounded-md px-3 py-1 transition-colors ${
+            className={`whitespace-nowrap rounded-md px-3 py-1 transition-colors ${
               mode === "magic_link"
                 ? "bg-surface text-ink shadow-sm"
                 : "text-muted-ink hover:text-ink"
