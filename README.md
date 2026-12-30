@@ -121,6 +121,7 @@ Supabase/PostgreSQL stores ideas, simulation jobs, clusters, personas, dialogue 
 - owner-scoped row-level security for browser access;
 - Realtime publication for job and dialogue updates;
 - atomic job creation using owner-row locking, server-only RPC permissions and a two-job concurrency quota;
+- UTC daily admission limits of 3 simulation attempts per account and 10 across the demo; accepted failed/cancelled/deleted runs still count, and crash recovery or queued jobs crossing midnight consume a new slot. This is an admission cap, not a hard inference-token or financial cap.
 - status constraints shared conceptually with `packages/shared/src/status.ts`;
 - heartbeat, unique worker leases and recovery fields for long-running work;
 - atomic cross-examination request reservations, idempotency and per-user rate limits.

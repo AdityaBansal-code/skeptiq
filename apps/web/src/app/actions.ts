@@ -8,8 +8,21 @@ import { pool } from "@/lib/db";
 export interface CreateJobState {
   ok: boolean;
   error?: string;
+  status?: number;
+  resetAt?: string;
 }
 
+function dailyQuotaError(message:string):CreateJobState|null {
+  const userLimit=message.includes("Simulation daily user limit reached");
+  const globalLimit=message.includes("Simulation daily global limit reached");
+  if(!userLimit&&!globalLimit)return null;
+  const reset=new Date();
+  reset.setUTCHours(24,0,0,0);
+  return {ok:false,status:429,resetAt:reset.toISOString(),
+    error:userLimit
+      ?"You have used your 3 simulation attempts for today. Failed or cancelled attempts count. Try again after 00:00 UTC."
+      :"The demo has reached its 10 simulation attempts for today. Try again after 00:00 UTC."};
+}
 /**
  * Pings the background worker health endpoint (if configured) to wake it up on Render/serverless hosts.
  */
@@ -93,6 +106,8 @@ export async function createJobAction(
   } catch (err: unknown) {
     const errMsg = err instanceof Error ? err.message : String(err);
     console.error("createJobAction error:", errMsg);
+    const daily=dailyQuotaError(errMsg);
+    if(daily)return daily;
     if (errMsg.includes("Concurrency limit reached")) {
       return {
         ok: false,
@@ -107,7 +122,7 @@ export async function createJobAction(
 
 export async function createQuickSimulationAction(
   formData: FormData
-): Promise<{ ok: boolean; jobId?: string; error?: string }> {
+): Promise<{ ok: boolean; jobId?: string; error?: string; status?:number; resetAt?:string }> {
   const parsed = createJobInputSchema.safeParse({
     ideaText: formData.get("rawText") || formData.get("ideaText"),
     config: {
@@ -157,6 +172,8 @@ export async function createQuickSimulationAction(
     return { ok: true, jobId: createdId };
   } catch (err: unknown) {
     const errMsg = err instanceof Error ? err.message : String(err);
+    const daily=dailyQuotaError(errMsg);
+    if(daily)return daily;
     if (errMsg.includes("Concurrency limit reached")) {
       return {
         ok: false,
@@ -228,6 +245,8 @@ export async function branchJobAction(
   } catch (err: unknown) {
     const errMsg = err instanceof Error ? err.message : String(err);
     console.error("branchJobAction error:", errMsg);
+    const daily=dailyQuotaError(errMsg);
+    if(daily)return daily;
     if (errMsg.includes("Concurrency limit reached")) {
       return {
         ok: false,

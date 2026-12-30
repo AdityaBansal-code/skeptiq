@@ -322,6 +322,7 @@ export function IdeaForm() {
       ) : null}
 
       <div className="pt-2">
+        <p className="mb-3 text-xs text-stone-500">Demo limits: 3 attempts per account and 10 across all accounts per UTC day. Failed or cancelled attempts count.</p>
         <button
           type="submit"
           disabled={pending || !ideaText.trim()}

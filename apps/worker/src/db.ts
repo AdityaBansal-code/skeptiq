@@ -28,4 +28,7 @@ pool.on("error", (err) => {
 export async function assertSchemaReady(): Promise<void> {
   await pool.query("select lease_token,stage_checkpoints,current_stage from simulation_jobs limit 0");
   await pool.query("select id,status,response from chat_requests limit 0");
+  await pool.query("select usage_day,subject,attempts from simulation_daily_usage limit 0");
+  const {rows}=await pool.query("select to_regprocedure('public.reserve_simulation_daily_slot(uuid)') is not null as ready");
+  if(!rows[0]?.ready)throw new Error("Simulation daily quota migration is missing.");
 }

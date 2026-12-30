@@ -14,6 +14,7 @@ interface ClaimRow {
   segment_count: number | null; rounds: number | null; debate_level: string | null;
   audience_preset: string | null; seed: number | null; webhook_url: string | null;
   raw_text: string; parent_job_id: string | null; branch_label: string | null;
+  needs_daily_slot: boolean;
 }
 
 /** One atomic claim, plus a unique lease that fences every subsequent mutation. */
@@ -40,7 +41,8 @@ export async function claimNextJob(): Promise<ClaimedJob | null> {
     `);
     const {rows} = await client.query<ClaimRow>(
       `select j.id,j.idea_id,j.user_id,j.mode,j.panel_size,j.segment_count,
-        j.rounds,j.debate_level,j.audience_preset,j.seed,j.webhook_url,j.parent_job_id,j.branch_label,i.raw_text
+        j.rounds,j.debate_level,j.audience_preset,j.seed,j.webhook_url,j.parent_job_id,j.branch_label,i.raw_text,
+        (coalesce(j.attempt_count,0)>0 or (j.created_at at time zone 'UTC')::date < (clock_timestamp() at time zone 'UTC')::date) as needs_daily_slot
        from simulation_jobs j join ideas i on i.id=j.idea_id
        where j.status='queued' and i.user_id=j.user_id
          and (j.parent_job_id is null or exists(
@@ -50,6 +52,17 @@ export async function claimNextJob(): Promise<ClaimedJob | null> {
        order by j.created_at,j.id limit 1 for update of j skip locked`);
     const row=rows[0];
     if (!row) { await client.query("commit"); return null; }
+    // First attempts created today already reserved on admission. A recovery
+    // attempt (or a backlog crossing UTC midnight) consumes a new daily slot.
+    if(row.needs_daily_slot){
+      const {rows:quota}=await client.query<{result:string}>(
+        "select public.reserve_simulation_daily_slot($1) as result",[row.user_id]);
+      if(quota[0]?.result!=="ok"){
+        await client.query("update simulation_jobs set status='failed',current_stage='failed',lease_token=null,error='Daily simulation attempt limit reached; start a new simulation after 00:00 UTC.',completed_at=now() where id=$1",[row.id]);
+        await client.query("commit");
+        return null;
+      }
+    }
     const leaseToken=randomUUID();
     await client.query(
       `update simulation_jobs

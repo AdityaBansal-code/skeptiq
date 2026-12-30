@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, test } from "node:test";
+import { after, before, beforeEach, test } from "node:test";
 import type { PoolClient } from "pg";
 
 const local = process.env.SKEPTIQ_TEST_DATABASE_URL === "postgresql://postgres:skeptiq_local_test@127.0.0.1:55435/skeptiq_test" &&
@@ -13,6 +13,7 @@ before(async () => {
   db = await import("./db.js");
   claim = await import("./claimJob.js");
 });
+beforeEach(async () => { if(local) await db.pool.query("delete from simulation_daily_usage"); });
 after(async () => { if (local) await db.pool.end(); });
 async function createJob(client: Pick<PoolClient,"query">, user: string) {
   const result = await client.query<{ id: string }>(
@@ -174,4 +175,70 @@ test("owned completed parent remains branchable, unlike malformed legacy complet
   const {clonePersonasFromParent}=await import("./pipeline/1-generatePersonas.js");
   const cloned=await withJobLease(leased!,()=>clonePersonasFromParent(valid,parent));
   assert.equal(cloned.length,1);assert.equal(cloned[0]!.profile.name,"Synthetic owned persona");
+});
+
+test("daily quota counts accepted failed/cancelled/deleted runs and branch attempts, but not rejected requests",{skip:!local},async()=>{
+  await db.pool.query("delete from ideas");
+  const parent=await createJob(db.pool as unknown as Pick<PoolClient,"query">,owner);
+  await db.pool.query("update simulation_jobs set status='completed' where id=$1",[parent]);
+  await assert.rejects(db.pool.query("select create_simulation_job_atomic($1,'short','segmentation',3)",[owner]),/Invalid simulation/);
+  const branch=(await db.pool.query("select create_simulation_job_atomic($1,$2,'segmentation',3,null,5,'quick','general_consumer',null,null,$3,null) as id",[owner,"Synthetic branch uses quota",parent])).rows[0].id;
+  await db.pool.query("update simulation_jobs set status='failed' where id=$1",[branch]);
+  const third=await createJob(db.pool as unknown as Pick<PoolClient,"query">,owner);
+  await db.pool.query("delete from simulation_jobs where id=$1",[third]);
+  await assert.rejects(createJob(db.pool as unknown as Pick<PoolClient,"query">,owner),/daily user limit/);
+  const counts=await db.pool.query("select subject,attempts from simulation_daily_usage order by subject");
+  assert.equal(counts.rows.find(r=>r.subject===owner).attempts,3);
+  assert.equal(counts.rows.find(r=>r.subject==="global").attempts,3);
+  await asUser(owner,async c=>{await assert.rejects(c.query("select reserve_simulation_daily_slot($1)",[owner]),/permission denied/);});
+});
+
+test("global quota is atomic across users and leaves no rejected admissions or ideas",{skip:!local},async()=>{
+  await db.pool.query("delete from ideas");
+  const users=Array.from({length:6},(_,i)=>`99999999-9999-4999-8999-99999999999${i}`);
+  for(const user of users)await db.pool.query("insert into auth.users(id) values($1) on conflict do nothing",[user]);
+  try{
+    const results=await Promise.allSettled(users.flatMap(user=>[createJob(db.pool as unknown as Pick<PoolClient,"query">,user),createJob(db.pool as unknown as Pick<PoolClient,"query">,user)]));
+    assert.equal(results.filter(r=>r.status==="fulfilled").length,10);
+    assert.ok(results.filter(r=>r.status==="rejected").every(r=>/daily global limit/.test(String(r.reason))));
+    assert.equal((await db.pool.query("select attempts from simulation_daily_usage where subject='global'")).rows[0].attempts,10);
+    assert.equal((await db.pool.query("select count(*)::int as n from ideas")).rows[0].n,10);
+  }finally{await db.pool.query("delete from auth.users where id=any($1::uuid[])",[users]);}
+});
+
+test("prior UTC day's usage does not affect today, and a queued prior-day job takes today's slot",{skip:!local},async()=>{
+  await db.pool.query("delete from ideas");
+  await db.pool.query("insert into simulation_daily_usage values (((clock_timestamp() at time zone 'UTC')::date-1),$1,3),(((clock_timestamp() at time zone 'UTC')::date-1),'global',10)",[owner]);
+  const id=await createJob(db.pool as unknown as Pick<PoolClient,"query">,owner);
+  await db.pool.query("update simulation_jobs set created_at=now()-interval '1 day' where id=$1",[id]);
+  const claimed=await claim.claimNextJob();
+  assert.equal(claimed?.id,id);
+  assert.equal((await db.pool.query("select attempts from simulation_daily_usage where subject=$1 and usage_day=(clock_timestamp() at time zone 'UTC')::date",[owner])).rows[0].attempts,2);
+});
+
+test("recovery attempt cannot exceed daily quota or start another lease",{skip:!local},async()=>{
+  await db.pool.query("delete from ideas");
+  const id=await createJob(db.pool as unknown as Pick<PoolClient,"query">,owner);
+  assert.equal((await claim.claimNextJob())?.id,id);
+  await db.pool.query("update simulation_jobs set heartbeat_at=now()-interval '5 minutes' where id=$1",[id]);
+  assert.equal(await claim.reapStaleJobs(),1);
+  // This simulates two other admitted attempts earlier in the same day.
+  await db.pool.query("update simulation_daily_usage set attempts=3");
+  assert.equal(await claim.claimNextJob(),null);
+  const {rows}=await db.pool.query("select status,error,lease_token,attempt_count from simulation_jobs where id=$1",[id]);
+  assert.equal(rows[0].status,"failed");assert.match(rows[0].error,/Daily simulation attempt limit/);
+  assert.equal(rows[0].lease_token,null);assert.equal(rows[0].attempt_count,1);
+});
+
+test("concurrent admissions at the final per-user daily slot admit exactly one",{skip:!local},async()=>{
+  await db.assertSchemaReady();
+  await db.pool.query("delete from ideas");
+  const first=await createJob(db.pool as unknown as Pick<PoolClient,"query">,owner);
+  const second=await createJob(db.pool as unknown as Pick<PoolClient,"query">,owner);
+  await db.pool.query("update simulation_jobs set status='completed' where id in ($1,$2)",[first,second]);
+  const results=await Promise.allSettled(Array.from({length:6},()=>createJob(db.pool as unknown as Pick<PoolClient,"query">,owner)));
+  assert.equal(results.filter(r=>r.status==="fulfilled").length,1);
+  assert.ok(results.filter(r=>r.status==="rejected").every(r=>/daily user limit/.test(String(r.reason))));
+  assert.equal((await db.pool.query("select attempts from simulation_daily_usage where subject='global'")).rows[0].attempts,3);
+  await asUser(owner,async c=>{await assert.rejects(c.query("select * from simulation_daily_usage"),/permission denied/i);});
 });

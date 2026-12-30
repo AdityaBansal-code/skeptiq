@@ -1,5 +1,5 @@
 /**
- * Dev helper: insert a test idea + queued simulation_jobs row straight into
+ * Dev helper: create a test idea + queued simulation_jobs row through the same quota RPC in
  * Postgres, so the worker's claim/status path can be exercised without the web
  * app (phase-wise-project-plan.md Phase 1 task 4).
  *
@@ -41,18 +41,10 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const { rows: [idea] } = await pool.query<{ id: string }>(
-    "insert into ideas (user_id, raw_text) values ($1, $2) returning id",
-    [userId, ideaText],
-  );
-
-  const { rows: [job] } = await pool.query<{ id: string }>(
-    `insert into simulation_jobs (idea_id, user_id, mode, panel_size, segment_count)
-     values ($1, $2, $3, $4, $5) returning id`,
-    [idea!.id, userId, config.mode, config.panelSize, config.segmentCount],
-  );
-
-  console.log(`queued job ${job!.id} (idea ${idea!.id}, user ${userId})`);
+  const {rows:[job]}=await pool.query<{id:string}>(
+    "select public.create_simulation_job_atomic($1,$2,$3,$4,$5) as id",
+    [userId,ideaText,config.mode,config.panelSize,config.segmentCount]);
+  console.log(`queued job ${job!.id} (user ${userId})`);
   await pool.end();
 }
 
