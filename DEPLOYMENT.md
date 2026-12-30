@@ -1,6 +1,6 @@
 # Production rollout and verification
 
-This checklist is an operator runbook, not an instruction to deploy automatically. Current code has been verified only against an isolated local PostgreSQL instance, simulated provider responses and a local browser preview. Production migration, authentication callback, provider usage and hosting dashboard settings still need approval and verification.
+This runbook covers deployment and recovery. The portfolio release is live at [skeptiq.vercel.app](https://skeptiq.vercel.app/) with a Render worker and personal Supabase database. Small production smoke tests passed. Follow the migration, permission, cost and recovery checks before future releases; never deploy this release to the former shared Supabase project.
 
 ## Hosting settings (verify against the current dashboards)
 
@@ -11,7 +11,7 @@ This checklist is an operator runbook, not an instruction to deploy automaticall
 | Database/Auth/Realtime | Same Supabase environment for web and worker. Session-pooler connection (port 5432) if direct IPv6 is unavailable. Preserve query ownership controls, RLS and Realtime. |
 | Public example | `/sample-report` is static, uses no private database data and needs neither a login nor paid inference. Start here when sharing the portfolio. |
 
-Existing public worker base URL supplied by the project owner: `https://skeptiq.onrender.com`. Verify the currently deployed web URL and branch/root settings in the hosting consoles after permission is granted. Do not assume that the local source is deployed because the public page is reachable.
+Public endpoints: [web application](https://skeptiq.vercel.app/) and [worker](https://skeptiq.onrender.com). Verify the intended deployed revision and branch/root settings in the hosting consoles after permission is granted. A reachable public page alone is not proof that the latest local source is deployed.
 
 ## Environment names
 
@@ -39,7 +39,7 @@ Supabase Authentication should have the deployed site's URL and an allow-listed 
 1. Build the tagged/selected release before the maintenance window (web with staging/public config, worker image from repo root). Confirm intended deployment branch, root and build commands. Do not publish secrets.
 2. Identify exact production project and take a verified, restorable owner-authorized backup/snapshot using the hosting provider or `pg_dump` with a secure credential channel. Backup schema, data and Supabase-specific auth/config according to provider guidance. Record prior deployment IDs and migration history. Do not log backup contents.
 3. Pause new job creation (maintenance page/access control at host), then drain or explicitly cancel active jobs under owner authorization. Check only aggregate counts; wait until nonterminal count is zero. Stop/scale old worker instances to zero and prevent auto-restart before SQL changes. Existing read-only shared pages may stay available if safe; old web must not accept writes during cutover.
-4. Apply only the pending tracked migration(s) in timestamp order, especially `20260908030000_harden_job_ownership_and_leases.sql`. Use the authorized Supabase migration mechanism and inspect pending migration history first. It runs in a transaction. Never run `db reset` on production; do not manually rewrite the historical migration files.
+4. Apply only the pending tracked migration(s) in timestamp order, including `20260908030000_harden_job_ownership_and_leases.sql` and `20260908040000_simulation_daily_quota.sql` when pending. Use the authorized Supabase migration mechanism and inspect pending migration history first. It runs in a transaction. Never run `db reset` on production; do not manually rewrite the historical migration files.
 5. Execute the read-only schema checks below. Confirm the new release's web and worker have the matching secret and point to the same database. Deploy/start the **new** worker, check restricted routes and public health, then deploy the **new** web app. Open public sample and verify auth before enabling new simulations.
 6. Resume user traffic only after staging smoke success and a production smoke review. Monitor job state/heartbeat and error rates without logging secrets or customer content.
 
@@ -97,9 +97,13 @@ Expected last checks: anon RPC false, share token default null, status constrain
 - Protect any new records created after release: do not drop lease/chat tables, blindly restore an earlier snapshot, or re-enable authenticated writes as a quick rollback. For full rollback, obtain separate approval, pause all writers, compare backup/release data, reverse or restore in an isolated copy, then execute the tested recovery plan using the provider's procedures. Treat restoring from a snapshot as potentially data-destructive.
 - Preserve the restorable backup until stability is confirmed; delete staging-only synthetic test resources only after review and with separate permission if necessary.
 
-## Evidence already available locally
+## Verified release evidence
 
-30 worker tests passed, including legacy ownership regressions, quota race, concurrent claims, cancellation/stale leases, owner-only HTTP chat and idempotency, webhook address guards, deterministic analysis and dialogue quality. Worker and web TypeScript checks passed. Next.js production build passed; local homepage and sample returned HTTP 200 and anonymous web chat returned 401. Desktop and 390px mobile sample render verified with no horizontal overflow. These are **local** results, not proof of production auth, model availability or live end-to-end inference. Public sample is a hand-authored illustration, not measured market evidence.
+- **Local:** 35/35 worker tests passed with no skips, including daily global/per-account quota races, legacy ownership regressions, concurrent claims, cancellation/stale leases, owner-only HTTP chat/idempotency, webhook address guards, deterministic analysis and model compatibility. Worker/web TypeScript checks passed; clean frozen-lockfile builds on Windows and Linux Node 22 generated all 13 static pages.
+- **Hosted:** two small fictional 3-person, 5-turn runs completed all six stages, including a post-quota smoke run with 14,918 recorded model tokens, eight dialogue references and three roster entries. Markdown and JSON exports parsed. Actual follow-up Q&A persistence, explicit sharing/revocation and private-report isolation across two owned test accounts were verified. Anonymous chat, export and queue-status returned 401; public home/sample/login rendered at desktop, 390px and 320px widths.
+- **Release:** quota migration applied to the personal project and permissions checked. Web revision 97b52d6 reached Ready after a cache-disabled redeploy; clean local Linux and Windows builds of that revision passed independently. If a later Vercel build fails in framework prerender, compare the exact commit and pinned tools in an isolated build before changing unrelated code.
+
+These smoke tests and regressions do not establish exhaustive security coverage, sustained load capacity or hosting resource headroom. The public sample is a hand-authored illustration, not measured market evidence. No private job identifiers or test-account details are included.
 
 ## Dependency security gate: locally verified embedding migration
 
@@ -117,7 +121,7 @@ New reports contain the optional, worker-controlled `embeddingVersion` field (`m
 
 The synthetic fixtures and prior-runtime vectors in `apps/worker/src/ai/fixtures` are deliberately non-customer data. The opt-in test uses `SKEPTIQ_EMBEDDING_MODEL_DIR` pointing to the provisioned, pinned model directory. With no local model the parity test skips; never count that as verified. Required files are `config.json`, `tokenizer.json`, `tokenizer_config.json`, and `onnx/model_quantized.onnx` from the exact revision. Set the optional directory in your local shell, then run `pnpm test` with the isolated test DB variables described above. Never point integration tests at production. If no model directory is configured, the worker downloads public pinned artifacts on the first embedding request (no paid inference), using its maintained library cache for ONNX. Pin the optional directory to a trusted build artifact or volume in deployment for deterministic startup.
 
-Cloud Node22 sequential 30-person CPU workload peaked around 198 MiB, while direct large batch stress used approximately 543 MiB; preserve the existing sequential wrapper. First cold-download probe took about 60.5 seconds on cloud and peaked at 163 MiB, with verified identical ONNX hash. These measurements are not the actual Render instance: before production, build the exact Linux worker Docker image (Node22), verify native runtime on the intended plan, headroom under real worker/DB/network load, and cold-start/download behavior. A small synthetic mock-provider staging run must prove all six stages, final versioned report, auth/cancel/share behavior. Do not deploy merely because the advisory registry reports zero. Actual provider inference, hosted resource limits and production auth remain unverified.
+Cloud Node22 sequential 30-person CPU workload peaked around 198 MiB, while direct large batch stress used approximately 543 MiB; preserve the existing sequential wrapper. First cold-download probe took about 60.5 seconds on cloud and peaked at 163 MiB, with verified identical ONNX hash. These measurements are not the actual Render instance: before production, build the exact Linux worker Docker image (Node22), verify native runtime on the intended plan, headroom under real worker/DB/network load, and cold-start/download behavior. A small synthetic mock-provider staging run must prove all six stages, final versioned report, auth/cancel/share behavior. Do not deploy merely because the advisory registry reports zero. Small production inference and authenticated access smoke tests have passed as recorded above. Sustained traffic, worst-case panel depths, hosted memory ceilings and provider availability beyond those runs remain unverified.
 
 ## Portfolio daily simulation quota (personal project only)
 

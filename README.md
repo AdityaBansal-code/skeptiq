@@ -1,301 +1,214 @@
-# Skeptiq (working name)
+# Skeptiq
 
-Skeptiq is an AI-assisted market-validation platform for stress-testing a product or business idea before investing heavily in it. A founder submits a proposition, selects an audience and simulation depth, and receives a structured synthetic focus-group report: independent reactions, opinion segments, objections, price-sensitivity signals, a multi-persona discussion, evidence-linked conclusions, and a concrete real-world validation plan.
+**AI-assisted market validation with simulated customer panels.**
 
-The repository contains a Next.js application, a long-running simulation worker, shared TypeScript contracts, and a Supabase/PostgreSQL schema. **Public demo:** Start the web app and visit `/sample-report`, no account, database data or inference required. The name is provisional and can be changed without altering the core architecture.
+Skeptiq helps founders test assumptions about a business idea before building it. Enter an idea, choose an audience and simulation depth, and a background worker creates a fictional customer panel. Each run produces a report with objections, adoption ranges, pricing signals, dialogue excerpts and a suggested experiment to run with real customers.
+
+**[Live application](https://skeptiq.vercel.app/)** · **[Explore a sample report (no account required)](https://skeptiq.vercel.app/sample-report)**
 
 > [!IMPORTANT]
-> The participants are AI-generated personas. Adoption ranges, segments, quotes, and pricing outputs are simulated decision-support signals—not measured market demand. Use the report to form hypotheses and design interviews or experiments, not as a substitute for evidence from real customers.
+> The panel is AI-generated. Its quotes, adoption ranges and pricing estimates can help decide what to test next, but they are not real customer feedback or proof of product-market fit.
 
-## What the product does
+## Quick walkthrough
 
-- Runs either a **segmentation** simulation to discover distinct audience positions or a **consensus** simulation to examine convergence and unresolved disagreement.
-- Supports panels from 3 to 30 personas and quick, standard, or exhaustive deliberation depths.
-- Targets general consumers, B2B SaaS buyers, Gen Z creators, small-business owners, developers, or healthcare audiences.
-- Performs source-aware market reconnaissance and handles novel ideas without inventing direct competitors.
-- Generates personas with different roles, constraints, buying behavior, and cognitive tendencies.
-- Captures each persona's independent reaction before group discussion to reduce immediate group influence.
-- Embeds reactions locally and clusters them with k-means; the worker can select the cluster count using silhouette scoring.
-- Simulates cross-talk between opposing audience segments and rejects truncated or instruction-leaking model responses before storage.
-- Produces an executive report with audience segments, objections, conditional adoption ranges, price sensitivity, supporting dialogue, and a next-step validation experiment.
-- Lets authenticated users monitor runs in real time, browse archives, inspect personas and dialogue, export Markdown or JSON, and cross-examine a persona after a run.
-- Supports public report links and branch simulations for testing a revised proposition against the original persona cohort.
-- Optionally sends completion email notifications and signed, SSRF-guarded webhooks.
+1. Open the [sample report](https://skeptiq.vercel.app/sample-report) to see a hand-authored fictional example without signing in or using inference credits.
+2. Sign in with your own account and create a small fictional simulation: 3 personas, Quick depth. Follow the live stage progress and panel dialogue.
+3. Inspect the completed report, export the evidence as Markdown or JSON, or ask a follow-up question. Enable a public link only if you intend to share the report.
 
-## How a simulation works
+## Features
 
-```text
-Idea + configuration
-        |
-        v
-0. Market reconnaissance
-        |
-        v
-1. Persona generation (or parent-cohort cloning for a branch)
-        |
-        v
-2. Independent reactions + four-point price questions
-        |
-        v
-3. Local embeddings + opinion clustering
-        |
-        v
-4. Adversarial cross-talk / Delphi-style deliberation
-        |
-        v
-5. Structured synthesis + evidence map + action plan
-        |
-        v
-Report, export, sharing, follow-up Q&A, and notifications
-```
-
-The worker claims with PostgreSQL `FOR UPDATE SKIP LOCKED` and a unique lease. Every artifact write checks the active lease under a transaction row lock, fencing the old worker if a run is cancelled or recovered. After each stage the worker records a progress checkpoint on the job row (used to show progress). Checkpoints are not currently read back for recovery: a job that is re-queued after a crash restarts from the first stage rather than resuming. The worker records heartbeats, retries transient stage failures, cleans partial stage artifacts before a retry, tracks token usage, and checks for cancellation. A stale-job reaper can reclaim interrupted work after the worker restarts.
-
-### Simulation controls
-
-| Control    | Options                                                                     |
-| ---------- | --------------------------------------------------------------------------- |
-| Mode       | `segmentation`, `consensus`                                                 |
-| Panel size | 3–30 personas (default 6)                                                   |
-| Depth      | Quick: 5 turns; Standard: 12 turns; Exhaustive: 24 turns                    |
-| Audience   | General consumer, B2B SaaS, Gen Z/creator, SMB, developer tools, healthcare |
-| Segments   | Automatic, or a requested count from 2–6                                    |
-| Seed       | Optional deterministic seed passed through supported generation steps       |
-| Branch     | Reuse a completed run's cohort to test a pivot                              |
+- Segmentation mode groups contrasting opinions; consensus mode explores agreement and disagreement.
+- Follow each of the six stages, personas and dialogue live, with polling as a fallback to Supabase Realtime.
+- Review reports with objections, conditional adoption ranges, price sensitivity and dialogue excerpts.
+- Branch a completed simulation to test a revised idea with the same panel, or ask a persona follow-up questions.
+- Browse the simulation archive, inspect personas, export Markdown or JSON, and optionally create a revocable public report link.
 
 ## Architecture
 
-```text
-Browser
-  |
-  v
-Next.js web app  <---- Supabase Auth + Realtime
-  |                         |
-  | server actions/API      |
-  v                         v
-PostgreSQL / Supabase <---- background worker
-                              |       |
-                              |       +-- local transformer embeddings
-                              +---------- Groq, with optional OpenRouter fallback
+The Next.js web app and the long-running TypeScript worker live in the same pnpm monorepo. PostgreSQL stores application data and serves as the durable job queue, so no separate queue service is needed.
+
+```mermaid
+flowchart LR
+    B["Browser"] --> W["Next.js web · Vercel"]
+    B <-->|Auth and Realtime| S["Supabase Auth and Realtime"]
+    W -->|Owner-checked actions and API| D[("Supabase PostgreSQL")]
+    S <-->|RLS-scoped data| D
+    D <-->|Claim, heartbeat, stage writes| K["Node.js worker · Render"]
+    W -->|Authenticated follow-up Q&A| K
+    K -->|Structured generation| G["Groq"]
+    K -.->|Optional fallback| O["OpenRouter free routes"]
+    K -->|Local 384D vectors and k-means| E["CPU embedding model"]
 ```
 
-### Repository layout
+### Six-stage simulation pipeline
 
-```text
-apps/
-  web/        Next.js 15 App Router UI, auth, API routes, exports, and live updates
-  worker/     Queue polling, multi-agent pipeline, health server, and notifications
-packages/
-  shared/     Zod schemas and TypeScript contracts shared by web and worker
-supabase/
-  migrations/ PostgreSQL schema, indexes, RLS policies, Realtime, and job RPCs
+```mermaid
+flowchart TD
+    I["Idea, audience and configuration"] --> A["1 · Market reconnaissance"]
+    A --> B["2 · Generate or clone personas"]
+    B --> C["3 · Independent reactions and price questions"]
+    C --> D["4 · Embeddings and opinion clustering"]
+    D --> E["5 · Adversarial cross-talk"]
+    E --> F["6 · Structured synthesis"]
+    F --> R["Report, validation plan, export and follow-up"]
 ```
 
-### Web application
+The worker uses public search context where available, validates structured model output with shared Zod contracts, and embeds independent reactions with a pinned quantized MiniLM model (384-dimensional normalized vectors). K-means identifies opinion groups; silhouette scoring can select a suitable cluster count. Synthetic pricing signals use a four-point Van Westendorp-style calculation. Report excerpts come from the simulated dialogue, not actual customer interviews.
 
-The web app provides:
+| Simulation control | Options |
+| --- | --- |
+| Mode | Segmentation or consensus |
+| Panel | 3–30 fictional personas (default 6) |
+| Depth | Quick: 5 dialogue turns; standard: 12; exhaustive: 24 |
+| Audience | General consumers, B2B SaaS, Gen Z/creators, SMBs, developers or healthcare |
+| Clustering | Automatic selection; the shared configuration supports a requested 2–6 segments |
+| Seed | Optional seed for supported inference steps; not a guarantee of identical provider output |
+| Pivot | Branch an owned, completed report and reuse its persona cohort |
 
-- a public landing page, a login-free illustrative sample report at `/sample-report`, and magic-link authentication;
-- an authenticated overview and new-simulation workflow;
-- simulation archive, persona explorer, reports, and settings;
-- a live job page driven by Supabase Realtime updates;
-- Markdown and JSON report exports;
-- private-by-default reports with explicit, revocable public sharing using an exact share token checked server-side;
-- branch/pivot creation and post-run persona cross-examination;
-- worker health, queue state, and wake endpoints for hosts that sleep idle services.
+## Engineering decisions
 
-### Worker
+| Challenge | Implementation |
+| --- | --- |
+| Concurrent queue claims | PostgreSQL `FOR UPDATE SKIP LOCKED` assigns a unique lease. Artifact writes validate the lease under a transaction row lock, fencing stale or cancelled workers. |
+| Worker interruption | Heartbeats and a stale-job reaper detect interrupted work. Transient stage failures retry after cleanup; crash recovery restarts from stage one, not from a checkpoint. |
+| Demo admission limits | The atomic job RPC permits at most **2 active/queued simulations per account**, **3 accepted attempts per account** and **10 total attempts across the demo per UTC day**. |
+| Data isolation | Supabase Auth and owner-scoped RLS guard browser access. Privileged web/worker queries explicitly check ownership; ordinary client roles cannot insert jobs or execute the admission RPC. |
+| Report privacy | New reports are private by default. Explicit public sharing uses an exact revocable token checked server-side; it does not grant broad anonymous table reads. |
+| Follow-up reliability | A server-only shared secret protects worker chat and metrics. Request reservations enforce idempotency and a 30-questions-per-hour per-account limit. |
+| External callbacks | Optional completion emails and signed webhooks; webhook delivery validates public HTTPS destinations, restricts ports, rejects redirects and blocks private/reserved IP ranges. |
 
-The worker claims queued jobs from PostgreSQL and advances them through the pipeline. It exposes:
+Admission counters are stored in a database ledger separate from jobs. Failed, cancelled or deleted accepted runs still count; rejected requests do not. Crash recovery or a queued run crossing UTC midnight uses another slot. The daily limit resets at 00:00 UTC. This is an admission cap, not a hard token or billing cap; provider retries, panel sizes, dialogue depth and Q&A still affect consumption.
 
-- `GET /health` (and `/`) for liveness only, without private job identifiers;
-- `GET /metrics` for worker metrics (server-to-server authentication required);
-- `POST /chat` (and `/api/chat`) for authenticated, owner-scoped, idempotent persona follow-up inference used by the web server.
+## Verified results
 
-The inference router uses Groq first and can fall back to free OpenRouter routes when configured. Model identifiers and free-tier availability can change, so treat the constants in `apps/worker/src/ai/groq.ts` as deployment configuration that should be rechecked periodically.
+The results below come from local regression tests and small production smoke tests. They do not establish sustained load capacity or exhaustive security coverage.
 
-### Database
+| Check | Evidence |
+| --- | --- |
+| Automated tests | **35/35 passed, 0 skipped** with an isolated PostgreSQL database, mocked/disabled external inference and the pinned local model. Tests cover quota races, owner isolation, leases, chat idempotency, webhook address guards, report contracts and analysis correctness. |
+| Build | Clean frozen-lockfile production builds on Windows and Linux (Node 22), including all 13 static pages. Workspace TypeScript checks pass. |
+| Embedding upgrade | 30 multilingual synthetic fixtures preserved all token IDs; minimum same-input cosine similarity 0.99664, top-1 match 30/30, fixed clustering partitions 16/16. This is compatibility evidence, not bitwise equality. |
+| Hosted smoke test | Two fictional three-person, five-turn production runs completed all six stages. The later run recorded 14,918 model tokens, eight dialogue references and three roster entries. Markdown and JSON exports parsed successfully. |
+| Hosted access checks | A live follow-up answer was saved, sharing and revocation worked, and a second test account could not read the first account's private run. Anonymous chat, export and queue requests returned 401. |
+| Responsive review | Public home, sample and login tested at 1365px, 390px and 320px without horizontal overflow; mobile tab labels and authenticated/anonymous sample navigation verified locally. |
+| Dependency audit | The latest recorded upgrade audit found zero known production advisories at the time of checking; dependencies and advisory databases change. Re-run the audit before release. |
 
-Supabase/PostgreSQL stores ideas, simulation jobs, clusters, personas, dialogue turns, reports, and cross-examinations. Migrations also configure:
-
-- owner-scoped row-level security for browser access;
-- Realtime publication for job and dialogue updates;
-- atomic job creation using owner-row locking, server-only RPC permissions and a two-job concurrency quota;
-- UTC daily admission limits of 3 simulation attempts per account and 10 across the demo; accepted failed/cancelled/deleted runs still count, and crash recovery or queued jobs crossing midnight consume a new slot. This is an admission cap, not a hard inference-token or financial cap.
-- status constraints shared conceptually with `packages/shared/src/status.ts`;
-- heartbeat, unique worker leases and recovery fields for long-running work;
-- atomic cross-examination request reservations, idempotency and per-user rate limits.
-
-The worker and server routes use a privileged PostgreSQL connection, so their authorization checks remain security-critical even when RLS is enabled for browser clients.
+Production smoke tests used fictional ideas and owned test accounts. See [DEPLOYMENT.md](./DEPLOYMENT.md) for deployment and test details.
 
 ## Technology stack
 
-- **Web:** Next.js 15, React 19, TypeScript, Tailwind CSS 4
-- **Authentication and realtime:** Supabase Auth, Supabase Realtime
-- **Database:** PostgreSQL via Supabase, `pg`, SQL migrations
-- **Validation/contracts:** Zod and a shared workspace package
-- **AI inference:** Groq SDK with optional OpenRouter fallback
-- **Embeddings/clustering:** `@huggingface/transformers` and `ml-kmeans`, run in the worker
-- **Workspace:** pnpm monorepo
+| Area | Technology |
+| --- | --- |
+| Web | Next.js 15 App Router, React 19, TypeScript, Tailwind CSS 4 |
+| API and worker | Next.js server actions and route handlers, long-running Node.js/TypeScript process |
+| Data and auth | Supabase PostgreSQL, Auth, Realtime and RLS |
+| AI | Groq with optional OpenRouter fallback; local @huggingface/transformers, ONNX Runtime and ml-kmeans |
+| Contracts | Zod, shared TypeScript schemas |
+| Infrastructure | pnpm monorepo, Vercel, Render Docker worker |
 
-## Local setup
+```text
+apps/
+  web/        App Router UI, auth, API routes, exports and live updates
+  worker/     Queue claims, six-stage pipeline, health, chat and notifications
+packages/
+  shared/     Shared configuration, statuses, persona and report contracts
+supabase/
+  migrations/ PostgreSQL schema, RLS, Realtime, job RPCs and quota ledger
+```
 
-### Prerequisites
+## Run locally
 
-- Node.js 20 or newer (the worker container uses Node 22)
-- pnpm 11.5.1 through Corepack
-- a Supabase project or compatible PostgreSQL database
-- a Groq API key for worker inference
-- optionally, an OpenRouter key for fallback inference
+### 1. Install
 
-### 1. Install dependencies
+Use Node.js 22 (the worker container's runtime) and pnpm 11.5.1 through Corepack.
 
 ```bash
 corepack enable
 pnpm install --frozen-lockfile
 ```
 
-### 2. Apply database migrations
+### 2. Set up a development database
 
-Link the Supabase CLI to your project and apply the files in `supabase/migrations` in timestamp order:
+Create a separate Supabase development project or compatible local stack. Apply all six migrations in timestamp order. Never link or reset an existing shared or production database for local testing.
 
 ```bash
-npx supabase link --project-ref YOUR_PROJECT_REF
+npx supabase link --project-ref YOUR_DEV_PROJECT_REF
 npx supabase db push
 ```
 
-For a fresh local Supabase stack, `npx supabase db reset` applies the same migration sequence. Review destructive database commands before running them against an existing project.
+For a fresh disposable local Supabase stack, `npx supabase db reset` applies the tracked migrations. Review its destructive effects before using it.
 
-### 3. Configure the web app
+### 3. Set environment variables
+
+Copy the tracked example files; keep real credentials in ignored environment files or a deployment secret store.
 
 ```bash
 cp apps/web/.env.example apps/web/.env.local
-```
-
-Required variables:
-
-| Variable                        | Purpose                                                               |
-| ------------------------------- | --------------------------------------------------------------------- |
-| `NEXT_PUBLIC_SUPABASE_URL`      | Supabase project URL used by browser and server clients               |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase public/anonymous key                                         |
-| `DATABASE_URL`                  | Server-side PostgreSQL connection for dashboard, exports, and sharing |
-| `WORKER_HEALTH_URL`             | Base URL of the worker, such as `http://localhost:3001`               |
-
-`WORKER_URL` and `NEXT_PUBLIC_WORKER_URL` are accepted aliases, but `WORKER_HEALTH_URL` is the recommended server-side setting. Set the same high-entropy `WORKER_SHARED_SECRET` (at least 32 characters) on both the web and worker. The web uses no inference keys and fails closed if the worker is unavailable; it never retries via a second local model.
-
-Configure the application's local and deployed auth callback URLs in Supabase Authentication settings.
-
-### 4. Configure the worker
-
-```bash
 cp apps/worker/.env.example apps/worker/.env
 ```
 
-| Variable                  | Required         | Purpose                                                              |
-| ------------------------- | ---------------- | -------------------------------------------------------------------- |
-| `DATABASE_URL`            | Yes              | PostgreSQL session-pooler connection used by the long-running worker |
-| `GROQ_API_KEY`            | For inference    | Primary model provider key                                           |
-| `OPENROUTER_API_KEY`      | No               | Fallback model provider key                                          |
-| `WORKER_SHARED_SECRET`    | For chat/metrics | Same server-only value as the web, at least 32 characters |
-| `WEBHOOK_SIGNING_SECRET`  | For webhooks     | Server-only HMAC key, at least 32 characters |
-| `WORKER_POLL_INTERVAL_MS` | No               | Queue polling interval; defaults to `2000`                           |
-| `LOG_LEVEL`               | No               | `debug`, `info`, `warn`, or `error`                                  |
-| `WORKER_PORT` / `PORT`    | No               | Health-server port; defaults to `3001`                               |
-| `RESEND_API_KEY`          | No               | Enables completion emails; otherwise notifications are logged        |
-| `EMAIL_FROM`              | No               | Sender address for completion emails                                 |
-| `NEXT_PUBLIC_SITE_URL`    | No               | Base URL placed in completion email links                            |
-| `TEST_USER_ID`            | Development only | User selected by the manual enqueue utility                          |
+| Web variable | Purpose |
+| --- | --- |
+| `NEXT_PUBLIC_SUPABASE_URL` | Development project URL |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Public anonymous key |
+| `DATABASE_URL` | Privileged server-side PostgreSQL connection |
+| `WORKER_HEALTH_URL` | Worker base URL, e.g. `http://localhost:3001` |
+| `WORKER_SHARED_SECRET` | Same high-entropy server-only value as the worker, at least 32 characters |
 
-Use Supabase's IPv4-compatible **session pooler** URL on hosts that cannot reach the direct IPv6 database endpoint. Keep all real credentials in ignored environment files or the deployment platform's secret store.
+`WORKER_URL` and `NEXT_PUBLIC_WORKER_URL` are accepted aliases. The web app does not need provider API keys. Configure the local and deployed `/auth/confirm` callback URLs in Supabase Authentication.
 
-### 5. Start both processes
+| Worker variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | Same development database; use the session pooler (port 5432) if direct IPv6 is unavailable |
+| `GROQ_API_KEY` | Primary inference provider |
+| `OPENROUTER_API_KEY` | Optional fallback provider |
+| `WORKER_SHARED_SECRET` | Same high-entropy server-only value as the web, at least 32 characters |
+| `WEBHOOK_SIGNING_SECRET` | Optional server-only HMAC key, at least 32 characters |
+| `SKEPTIQ_EMBEDDING_MODEL_DIR` | Optional provisioned directory for pinned model artifacts |
+| `WORKER_POLL_INTERVAL_MS`, `LOG_LEVEL` | Optional queue polling (default 2000ms) and logging (default info) |
+| `WORKER_PORT` or `PORT` | Health server port (default 3001) |
+| `RESEND_API_KEY`, `EMAIL_FROM`, `NEXT_PUBLIC_SITE_URL` | Optional completion email configuration |
+| `TEST_USER_ID` | Development-only account for the manual enqueue helper |
 
-In separate terminals:
+The worker loads `.env.local` after `.env` if present. Verify overrides before starting any local worker. Never publish database credentials, API keys or shared secrets as `NEXT_PUBLIC_*` values.
+
+### 4. Start the web and worker
+
+In separate terminals at the repository root:
 
 ```bash
 pnpm dev:web
-```
-
-```bash
 pnpm dev:worker
 ```
 
-Open `http://localhost:3000`. The worker health endpoint is available at `http://localhost:3001/health` by default.
+Web: `http://localhost:3000` · Worker liveness: `http://localhost:3001/health`.
 
-To enqueue a development job from the terminal after at least one user exists:
+Sign in with a development test account and choose **Quick**, **3 personas** for a small real run, or open the sample report without invoking model providers. The terminal helper also uses the same admission RPC:
 
 ```bash
-pnpm --filter worker enqueue
+pnpm --filter worker enqueue "A fictional bicycle repair pickup service for busy renters" --panel 3
 ```
 
-## Verification
+Only use the helper against a development database and an owned test account.
+
+## Testing and deployment
 
 ```bash
-# Type-check every workspace
+pnpm test
 pnpm typecheck
-
-# Build every workspace (the worker build is a TypeScript check)
 pnpm build
-
-# Check formatting
-pnpm format:check
+pnpm audit --prod
 ```
 
-Focused worker tests use Node's test runner through `tsx`. Use `pnpm test` from the repository root or `pnpm --filter worker test` for the worker. The following focused subset can also be run:
+Tests use Node's test runner through tsx. The database integration suite deliberately skips unless its exact isolated loopback database configuration is supplied (see [integration test guard](./apps/worker/src/claim-authorization.integration.test.ts)); model parity also requires the pinned local model directory. Default test runs may have skips, so inspect the counts. The test suite disables or mocks external inference, and the full verified run used a disposable Postgres database. Never point integration tests at production.
 
-```bash
-pnpm --filter worker exec node --import tsx --test \
-  --import ./src/test-setup.ts src/ai/search.test.ts \
-  src/ai/completion-quality.test.ts \
-  src/pipeline/dialogue-quality.test.ts
-```
-
-The current `lint` scripts are placeholders, not a configured ESLint gate.
-
-## Deployment
-
-Follow the [production rollout and verification runbook](./DEPLOYMENT.md). The old worker must be stopped before applying the new hardening migration; it otherwise recreates the insecure RPC and auto-generates share tokens. Test the migration on staging, provision matching server-only secrets, deploy the new worker and web, then verify health, auth and the smallest possible synthetic run. Do not apply migrations or start live inference just to show the sample.
-
-Hosts that suspend free services can terminate an active simulation. The worker's heartbeat and stale-job recovery reduce the chance of a permanently stuck job, but they do not make an interrupted model call instantaneous or guarantee zero duplicated provider work.
-
-## Security and operational notes
-
-- Never commit `.env`, `.env.local`, provider keys, database passwords, or Supabase service-role keys.
-- Browser access is protected by Supabase Auth and row-level security; privileged worker and server database access must retain explicit ownership checks.
-- Public shares are resolved server-side using the complete token rather than broad anonymous table access.
-- Webhook delivery validates HTTPS targets and blocks private/reserved network destinations to reduce SSRF risk.
-- The browser-facing chat API verifies owner access; the worker rechecks ownership and requires a server-to-server secret. Request reservations and atomic limits prevent duplicate stored answers and overlapping quota bypass. Public health deliberately exposes no job identifier.
-- Free model tiers have changing quotas, model inventories, latency, and availability. Configure fallbacks and monitor provider failures.
-- Reports may contain model-generated inaccuracies or stereotypes. Do not use them for high-stakes decisions or claims about protected groups.
+The public sample works without the worker. The worker's `GET /health` deliberately reveals no private job identifier. Worker `GET /metrics` and `POST /chat` require the server-only secret. Use the [deployment runbook](./DEPLOYMENT.md) for migrations, Vercel/Render settings, verification and recovery. Old worker builds that execute runtime DDL are not safe rollback targets after hardening.
 
 ## Known limitations
 
-- The platform simulates qualitative feedback; it does not establish product-market fit or statistically valid demand.
-- Search reconnaissance depends on public search results and can be incomplete.
-- Price sensitivity is directional because the sample is synthetic and small.
-- Provider output quality and quotas can materially change a run.
-- ESLint remains a placeholder; the test command does not constitute a production integration test. Real auth and provider inference still require staging smoke tests.
-- Free hosting can pause the worker or the database; production readiness depends on monitoring and a verified staging run.
-- No open-source license is currently included; the repository is not automatically licensed for reuse.
-
-## Contributing
-
-Keep changes scoped and source-grounded. Before opening a pull request:
-
-1. update shared schemas and SQL constraints together when changing persisted status or configuration values;
-2. add migrations instead of editing an already-deployed migration;
-3. keep secrets in local environment files;
-4. run type-checking, the production build, formatting checks, and relevant focused tests;
-5. document limitations honestly, especially where outputs are simulated rather than measured.
-
-## Project status
-
-This is an active pre-release project. The product name, model routing, deployment choices, and some operational controls may change as real-user validation continues.
-
-### Public demo and secure local verification
-
-The landing page links to **/sample-report**, an illustrative report with fictional examples, no login, no model usage, and no measured adoption metrics. Actual runs remain private unless the owner enables a public link; links can be revoked.
-
-Before running/deploying the new worker/web, apply `supabase/migrations/20260908030000_harden_job_ownership_and_leases.sql` in order (test/staging first). The worker no longer modifies SQL definitions at runtime. Configure the same strong, server-only `WORKER_SHARED_SECRET` (at least 32 characters) on both services. Public `/health` reports liveness without identifiers; chat and metrics require that secret. Webhook delivery requires an operator-provisioned `WEBHOOK_SIGNING_SECRET` of at least 32 characters. A recipient verifies the HMAC-SHA256 of the timestamp, a dot, and the raw body against `X-IceCream-Signature`; timestamp is in `X-IceCream-Timestamp`. Destinations must be public HTTPS, port 443; redirects are not followed.
-
-Regression tests cover atomic owner quotas, direct insert prevention, concurrent claims, stale/cancelled leases, signed webhook address policy, chat authorization/idempotency, deterministic silhouette and comparable simulated price thresholds. Integration tests require the explicitly isolated loopback database specified in the test file; they skip on any other URL. Provider calls are mocked/disabled in those tests.
+- Synthetic panels do not replace real customer interviews, experiments or measured demand. Search results and model output can be incomplete or inaccurate.
+- Provider model availability, free-tier quotas and hosting cold starts can change. Daily job admissions are capped, but tokens and billing still need provider-side limits. Q&A has a per-account hourly limit, not a global daily limit.
+- Interrupted runs restart from the first stage; duplicate provider work is possible. The sample report is static and consumes no inference.
+- Seeded generation is not deterministic across all inference providers. Embedding upgrades preserve tested compatibility, not exact equality.
+- ESLint scripts are placeholders; production smoke tests are limited in scope, and sustained load or hosting memory ceilings have not been established under representative traffic.
+- No open-source license has been added; the repository is not automatically licensed for reuse.
